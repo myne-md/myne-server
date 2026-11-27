@@ -1,0 +1,9 @@
+# Every path is owned by the maintainer until a second maintainer is added.
+* @kaya-env
+
+# Security-sensitive surfaces stay with the same owner explicitly.
+/.github/ @kaya-env
+/LICENSE @kaya-env
+/LICENSE-ASSETS @kaya-env
+/NOTICE @kaya-env
+/deploy/ @kaya-env
