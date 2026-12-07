@@ -12,7 +12,7 @@
 // plaintext leak; no root_key), and a SCRAM verifier is a password-hash equivalent.
 // auth.json MUST inherit the same backup/secret hygiene as the blob store. v0.1 does
 // not encrypt it at rest (a key on the same disk buys little vs disk compromise);
-// see docs/self-host-policy.md. Tokens carry no expiry — track TTL/rotation as a
+// see self-host-policy.md. Tokens carry no expiry — track TTL/rotation as a
 // follow-up (the real risk amplifier under a one-time disk read).
 package authpersist
 

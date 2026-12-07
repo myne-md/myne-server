@@ -50,7 +50,7 @@ sha256-pinned restic and rclone, fetched by `scripts/fetchtool`; see `NOTICE`.
   timestamps live inside the encrypted blob.
 - **No email at signup or recovery — ever.**
 - Wire-protocol or storage-schema changes update the main repo's
-  `docs/spec/server-protocol.md` and include migration notes.
+  `server-protocol.md` and include migration notes.
 - Docker image bases and bundled binaries stay pinned by digest/sha256; the image
   is built from this source, not pulled from an unpublished package.
 - Commits carry a `Signed-off-by:` trailer (DCO 1.1). No CLA.

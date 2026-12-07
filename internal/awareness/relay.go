@@ -6,7 +6,7 @@
 // Notifier shape but transports content, never inspects a frame byte, and
 // matches the room id by exact equality. The frame is end-to-end-sealed
 // (protocol/src/awareness_frame.rs); the relay holds no key. See
-// docs/spec/server-protocol.md §3.5 and design notes/sync/0657.
+// server-protocol.md §3.5 and design notes/sync/0657.
 package awareness
 
 import (
