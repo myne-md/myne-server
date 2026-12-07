@@ -39,7 +39,7 @@ These are load-bearing for the zero-knowledge claim. Walking any of them back si
 - **User-meaningful timestamps live inside the encrypted blob.** The server's per-note counter is opaque and is never exposed as if it were a real timestamp; there is no server-side last-write-wins.
 - **No email at signup, no email recovery — ever.** This holds on the server as it does on the client.
 
-Cross-implementation byte-level agreement is enforced by the [`myne-test-vectors`](https://github.com/myne-md/myne-test-vectors) companion: any server-side primitive must reproduce the same bytes as the Phase 1 Rust client, with no custom primitive implementations and hash-pinned dependencies.
+Cross-implementation byte-level agreement is enforced by the [`myne-test-vectors`](https://github.com/myne-md/myne-test-vectors) companion: any server-side primitive must reproduce the same bytes as the v1.0 Rust client, with no custom primitive implementations and hash-pinned dependencies.
 
 See `AGENTS.md` for the deferred design decisions and the gotchas that protect these commitments.
 
