@@ -23,7 +23,7 @@
 - [ ] The server still stores/relays **ciphertext only** — no plaintext, no key material, no way to decrypt.
 - [ ] No cross-account correlation surface and **no persistent per-IP logging** introduced (abuse is per-account counters).
 - [ ] Hosted and self-hosted still share the exact same trust boundary (TB5).
-- [ ] Wire-protocol or storage-schema changes are reflected in `myne/docs/spec/server-protocol.md` and include migration notes.
+- [ ] Wire-protocol or storage-schema changes are reflected in `myne/server-protocol.md` and include migration notes.
 - [ ] `gofmt`, `go vet`, `go test ./...` pass; the vector gate passes with `MYNE_TEST_VECTORS_DIR`.
 
 ## Developer Certificate of Origin

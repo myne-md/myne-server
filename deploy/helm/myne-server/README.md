@@ -4,7 +4,7 @@
 Runs Myne's zero-knowledge sync server on Kubernetes. The server stores and relays
 opaque ciphertext blobs and never holds a key that could decrypt anything, so
 running it on a cluster changes **who operates it**, not what it can see
-(`docs/self-host-policy.md`, trust boundary TB5).
+(`self-host-policy.md`, trust boundary TB5).
 
 The Compose path is the primary one and is what the user guide walks through
 ("Run your own sync server"). This chart is the same server, the same image and the
@@ -33,7 +33,7 @@ curl http://127.0.0.1:8080/readyz     # {"status":"ready"} once migrations finis
   name. Native clients verify the chain against the Mozilla roots bundled with the
   app and check the server name on every connection; a private CA — including one
   installed on the machine or pushed by device management — is **not consulted**, and
-  a self-signed certificate is refused (`docs/self-host-policy.md` §6). `cert-manager`
+  a self-signed certificate is refused (`self-host-policy.md` §6). `cert-manager`
   with an ACME issuer is the ordinary way to satisfy this.
 
 ## One replica, one writer
@@ -125,7 +125,7 @@ neutral in another: the blobs are already client-encrypted, so the server's inab
 to read them is unchanged, but the window in which a **deleted** note still exists
 somewhere becomes `retention horizon + backup retention`, and the restic repository
 key plus destination credentials become a new operator-held secret. That window is
-one you owe your users, not one you set quietly (`docs/self-host-policy.md` §3/§4).
+one you owe your users, not one you set quietly (`self-host-policy.md` §3/§4).
 
 **The volume itself is the other half of the backup story**, and it is the one that
 restores fast: blobs, account metadata, the head chain and `auth.json` live in one

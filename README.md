@@ -10,7 +10,7 @@ Myne is a multi-repo project under [github.com/myne-md](https://github.com/myne-
 
 ## Status
 
-**Active, pre-alpha.** No longer a scaffold: the server runs, stores and relays the vault, and builds as a container image and ships Helm charts. It is a Go program (`go 1.26`), one binary at `cmd/myne-server`, and it is the implementation behind the main repo's normative [`server-protocol.md`](https://github.com/myne-md/myne/blob/develop/docs/spec/server-protocol.md).
+**Active, pre-alpha.** No longer a scaffold: the server runs, stores and relays the vault, and builds as a container image and ships Helm charts. It is a Go program (`go 1.26`), one binary at `cmd/myne-server`, and it implements the server-side contract this repository's route table defines.
 
 What exists today:
 
@@ -22,7 +22,7 @@ What exists today:
 - `scripts/` — `repro-gate.sh` and the fetch tool.
 - `go test ./...` is the suite, with a test file beside every package.
 
-The wire surface today: `/auth/*` (register, SCRAM init and final, verifier, device approve and revoke), `/sync/*` (blob push and pull, poke), `/attachments/*`, `/b2b/*` (invites, membership, retirement, profiles, group packages), and `/admin/*` behind `MYNE_ADMIN_SOCKET`. Route names and the wire contract are normative in the main repo's [`server-protocol.md`](https://github.com/myne-md/myne/blob/develop/docs/spec/server-protocol.md) and [`sync-protocol.md`](https://github.com/myne-md/myne/blob/develop/docs/spec/sync-protocol.md).
+The wire surface today: `/auth/*` (register, SCRAM init and final, verifier, device approve and revoke), `/sync/*` (blob push and pull, poke), `/attachments/*`, `/b2b/*` (invites, membership, retirement, profiles, group packages), and `/admin/*` behind `MYNE_ADMIN_SOCKET`. Route names and the wire contract are normative in this repository's own handlers and listed in this repository's route table, with the client-side expectations in the main repo's published protocol specification.
 
 ## How it works
 
@@ -78,7 +78,7 @@ Four of these need a sentence rather than a default:
   user's expectation that deletion means gone.
 
 **The `why` is not here.** What each knob obliges an operator to do, and what it costs, is
-normative and lives in `docs/self-host-policy.md` in the `myne` repo (sections 3 and 4); this
+normative and lives in `self-host-policy.md` in the `myne` repo (sections 3 and 4); this
 file is the AGPL implementation and does not restate a CC-BY contract. The annotated,
 per-knob copy an operator actually edits is `the operator-side bundle`, and the two
 are compared on every commit by `scripts/check-server-env-roster.mjs` in the `myne` repo, so

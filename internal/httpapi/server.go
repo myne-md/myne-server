@@ -507,7 +507,7 @@ func runListener(ctx context.Context, ln net.Listener) error {
 	// A vault this person owns ALONE goes with the account. A vault they share
 	// keeps its bytes and loses only this binding: the other members' data is not
 	// this person's to destroy, and the vault is left owner-less rather than
-	// silently deleted. That trade is stated in `docs/spec/server-protocol.md`
+	// silently deleted. That trade is stated in `server-protocol.md`
 	// §3.1a ("Account erasure").
 	deleteAccount := func(a ids.AccountNumberHash) error {
 		person := membership.PersonID(a)

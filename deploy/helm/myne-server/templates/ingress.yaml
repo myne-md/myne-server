@@ -5,7 +5,7 @@ READ THIS BEFORE ENABLING.
 
 The Compose bundle ships a Caddy edge whose access log DELETES every IP-bearing
 field, because "no persistent server-side IP logging" is a commitment the server
-makes to its users and the operator inherits it (docs/self-host-policy.md §3).
+makes to its users and the operator inherits it (self-host-policy.md §3).
 
 An Ingress replaces that edge. Whatever your ingress controller logs is now YOUR
 log: ingress-nginx, Traefik and most others write the client address and the
