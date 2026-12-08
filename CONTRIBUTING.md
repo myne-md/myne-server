@@ -9,7 +9,7 @@ the trust boundary: it stores ciphertext, relays it, and never holds a key.
   request/response shape.
 - For a security issue, do **not** open a public issue; follow `SECURITY.md`.
 - For a wire-protocol or storage-schema change, open a short proposal and update
-  the main repo's `docs/spec/server-protocol.md` in the same change. Migration
+  the main repo's `server-protocol.md` in the same change. Migration
   notes are part of the change, not a follow-up.
 
 ## Build and test
