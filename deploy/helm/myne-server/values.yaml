@@ -62,7 +62,7 @@ storage:
 
 # Server policy knobs. These are the same knobs as the Compose bundle's .env, with
 # the same defaults; see the operator-side bundle for what each one
-# obliges you to do, and docs/self-host-policy.md in the myne repo for the
+# obliges you to do, and self-host-policy.md in the myne repo for the
 # normative half.
 config:
   MYNE_MAX_ACCOUNTS: "1000000"
@@ -131,7 +131,7 @@ backup:
   passwordFile: /etc/myne/secrets/restic-password
   intervalSeconds: 86400
   # Disclosed retention window. Widening it past what you tell your users re-creates
-  # the hoarding docs/self-host-policy.md forbids.
+  # the hoarding self-host-policy.md forbids.
   retentionDays: 14
   # Optional: an existing Secret holding `rclone.conf`, for an rclone-backed target.
   rcloneConfigSecret: ""
