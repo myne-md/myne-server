@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Decide whether this scheduled run has anything new to build.
 #
 # Reads the last successful run of the workflow this step belongs to, lists the
@@ -47,11 +48,20 @@ if [ "$last" = "$GITHUB_SHA" ]; then
   exit 0
 fi
 
-# One compare call for the whole range, not one per commit. The API truncates
+# One compare call for the whole range, not one per commit. A rename reports
+# the new path in filename and the old path in previous_filename, so both are
+# listed: moving a source file into docs/ still has to run. The API truncates
 # its file list at 300 entries, so a range at or past that limit is treated as
 # "unknown, therefore run" rather than counted as whatever the list shows.
-if ! changed="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${last}...${GITHUB_SHA}" --jq '.files[].filename')"; then
+if ! compared="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${last}...${GITHUB_SHA}" --jq '([.status] + [.files[] | (.filename, (.previous_filename // empty))])[]')"; then
   echo "::warning::change-gate could not compare $last and $GITHUB_SHA; running"
+  emit true
+  exit 0
+fi
+status="$(printf '%s\n' "$compared" | head -n 1)"
+changed="$(printf '%s\n' "$compared" | tail -n +2)"
+if [ "$status" != "ahead" ] && [ "$status" != "identical" ]; then
+  echo "::warning::change-gate compare status is $status for $last and $GITHUB_SHA; running"
   emit true
   exit 0
 fi
