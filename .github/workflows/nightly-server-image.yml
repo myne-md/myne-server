@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   packages: write
 
 concurrency:
@@ -25,7 +26,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The schedule fires every night whether or not develop moved. This gate
+  # skips the image build when the last successful run of this workflow is the
+  # commit this run is on, or when every file changed since that run is
+  # documentation. scripts/ci-change-gate.sh holds the contract; the ignore list
+  # below is an ignore list on purpose, so a path nobody listed still runs.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IGNORE_PATHS: |
+            docs/**
+            AGENTS.md
+            CODE_OF_CONDUCT.md
+            CONTRIBUTING.md
+            KNOWN-GAPS-711.md
+            LICENSING.md
+            README.md
+            SECURITY.md
+            TRADEMARK.md
+            .github/ISSUE_TEMPLATE/**
+            .github/PULL_REQUEST_TEMPLATE.md
+            .github/pull_request_template.md
+            .github/CODEOWNERS
+        run: bash scripts/ci-change-gate.sh
+
   image:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
