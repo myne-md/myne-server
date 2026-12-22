@@ -18,6 +18,7 @@ type PersistedInvite struct {
 	Recipient []byte `json:"recipient"`
 	Vault     []byte `json:"vault"`
 	Payload   []byte `json:"payload"`
+	Note      []byte `json:"note,omitempty"`
 	Claimed   bool   `json:"claimed"`
 }
 
@@ -52,6 +53,7 @@ func (s *Store) Snapshot() []PersistedInvite {
 			Recipient: inv.Recipient[:],
 			Vault:     inv.Vault[:],
 			Payload:   inv.Payload,
+			Note:      append([]byte(nil), inv.Note...),
 			Claimed:   inv.Claimed,
 		})
 	}
@@ -74,7 +76,8 @@ func (s *Store) Load(rows []PersistedInvite) error {
 		copy(vault[:], r.Vault)
 		payload := make([]byte, len(r.Payload))
 		copy(payload, r.Payload)
-		byID[id] = Invite{ID: id, Recipient: recipient, Vault: vault, Payload: payload, Claimed: r.Claimed}
+		note := append([]byte(nil), r.Note...)
+		byID[id] = Invite{ID: id, Recipient: recipient, Vault: vault, Payload: payload, Note: note, Claimed: r.Claimed}
 	}
 	s.mu.Lock()
 	s.byID = byID

@@ -5,6 +5,7 @@ package authapi
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -29,11 +30,12 @@ func newInviteEnv(t *testing.T) *inviteEnv {
 	return &inviteEnv{b2bEnv: e, ownerA: ownerA.TokenHex}
 }
 
-func (e *inviteEnv) createInvite(t *testing.T, bearer, recipientHex string, payload []byte) (*http.Response, string, []byte) {
+func (e *inviteEnv) createInvite(t *testing.T, bearer, recipientHex string, payload, note []byte) (*http.Response, string, []byte) {
 	t.Helper()
 	resp, body := sendJSON(t, http.MethodPost, e.srv.URL+"/b2b/invites", bearer, createInviteReq{
 		RecipientPersonIDHex: recipientHex,
 		PayloadB64:           base64.StdEncoding.EncodeToString(payload),
+		NoteB64:              base64.StdEncoding.EncodeToString(note),
 	})
 	var cr createInviteResp
 	_ = json.Unmarshal(body, &cr)
@@ -53,7 +55,7 @@ func TestB2B_InviteRelay_StoredSealedListedAndReClaimable(t *testing.T) {
 	_, otherTok := e.account(t, b2bOther, 0x0e)
 
 	payload := []byte("sealed invite payload, opaque to the server through and through")
-	resp, inviteID, body := e.createInvite(t, e.ownerA, b2bMember, payload)
+	resp, inviteID, body := e.createInvite(t, e.ownerA, b2bMember, payload, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("create invite: want 200, got %d: %s", resp.StatusCode, body)
 	}
@@ -164,7 +166,7 @@ func TestB2B_InviteRelay_ReClaimBySameRecipientIsIdempotent(t *testing.T) {
 	_, otherTok := e.account(t, b2bOther, 0x0e)
 
 	payload := []byte("sealed invite payload for the member's second device")
-	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, payload)
+	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, payload, nil)
 
 	// Device 1 claims first, exactly as before.
 	resp, body := e.claim(t, memberTokDevice1, inviteID)
@@ -240,7 +242,7 @@ func TestB2B_RemovedMemberCannotReClaimTheStoredInvite(t *testing.T) {
 	vault := acct(t, b2bVaultA)
 	person := b2bPersonID(t, b2bMember)
 
-	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, []byte("x"))
+	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, []byte("x"), nil)
 
 	// The member claims and is bound, and the claim mints a working token.
 	resp, body := e.claim(t, memberTok, inviteID)
@@ -300,7 +302,7 @@ func TestB2B_InviteRelay_FrameCarriesOnlyRoutingFields(t *testing.T) {
 	e := newInviteEnv(t)
 	_, memberTok := e.account(t, b2bMember, 0x0d)
 
-	_, inviteID, body := e.createInvite(t, e.ownerA, b2bMember, []byte("x"))
+	_, inviteID, body := e.createInvite(t, e.ownerA, b2bMember, []byte("x"), nil)
 	assertKeys(t, body, "invite_id_hex", "vault_account_hash_hex", "recipient_person_id_hex")
 
 	_, listBody := sendJSON(t, http.MethodGet, e.srv.URL+"/b2b/invites", memberTok, nil)
@@ -338,7 +340,7 @@ func TestB2B_InviteRelay_Authorization(t *testing.T) {
 	_, memberTok := e.account(t, b2bMember, 0x0d)
 
 	// A member token is not an owner token: it cannot post an invite.
-	if resp, _, _ := e.createInvite(t, memberTok, b2bOther, []byte("x")); resp.StatusCode != http.StatusUnauthorized {
+	if resp, _, _ := e.createInvite(t, memberTok, b2bOther, []byte("x"), nil); resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("member posting an invite: want 401, got %d", resp.StatusCode)
 	}
 	// An unregistered bearer cannot list or claim.
@@ -346,11 +348,11 @@ func TestB2B_InviteRelay_Authorization(t *testing.T) {
 		t.Fatalf("unknown bearer listing: want 401, got %d", resp.StatusCode)
 	}
 	// A malformed recipient id is refused at the door.
-	if resp, _, _ := e.createInvite(t, e.ownerA, "not-hex", []byte("x")); resp.StatusCode != http.StatusBadRequest {
+	if resp, _, _ := e.createInvite(t, e.ownerA, "not-hex", []byte("x"), nil); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("malformed recipient: want 400, got %d", resp.StatusCode)
 	}
 	// An over-cap payload is refused rather than stored.
-	if resp, _, _ := e.createInvite(t, e.ownerA, b2bMember, bytes.Repeat([]byte{9}, maxInviteBytes+1)); resp.StatusCode != http.StatusBadRequest {
+	if resp, _, _ := e.createInvite(t, e.ownerA, b2bMember, bytes.Repeat([]byte{9}, maxInviteBytes+1), nil); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("over-cap payload: want 400, got %d", resp.StatusCode)
 	}
 }
@@ -381,7 +383,7 @@ func TestB2B_VaultInviteList_OwnerSeesClaimedVersusPending(t *testing.T) {
 		t.Fatalf("empty vault list: want 200 with no rows, got %d %+v", resp.StatusCode, got)
 	}
 
-	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, []byte("x"))
+	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, []byte("x"), nil)
 
 	resp, rows := listVault(e.ownerA)
 	if resp.StatusCode != http.StatusOK {
@@ -409,6 +411,130 @@ func TestB2B_VaultInviteList_OwnerSeesClaimedVersusPending(t *testing.T) {
 	// After the member claims, the owner sees it marked claimed.
 	if resp, rows := listVault(e.ownerA); resp.StatusCode != http.StatusOK || len(rows) != 1 || !rows[0].Claimed {
 		t.Fatalf("post-claim owner list: want the invite claimed, got %d %+v", resp.StatusCode, rows)
+	}
+}
+
+// A sealed note sent beside the payload is released to the recipient verbatim on
+// the list, and nowhere else: not in the create response, the claim response or
+// the owner-side list.
+func TestB2B_InviteRelay_NoteListedToRecipientByteIdentically(t *testing.T) {
+	e := newInviteEnv(t)
+	_, memberTok := e.account(t, b2bMember, 0x0d)
+
+	note := []byte{0x00, 0x01, 0xff, 's', 'e', 'a', 'l', 'e', 'd', '-', 'n', 'o', 't', 'e'}
+	payload := []byte("sealed invite payload with a note")
+	resp, inviteID, body := e.createInvite(t, e.ownerA, b2bMember, payload, note)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create invite with note: want 200, got %d: %s", resp.StatusCode, body)
+	}
+	assertKeys(t, body, "invite_id_hex", "vault_account_hash_hex", "recipient_person_id_hex")
+
+	_, listBody := sendJSON(t, http.MethodGet, e.srv.URL+"/b2b/invites", memberTok, nil)
+	var listEnv struct {
+		Invites []inviteWire `json:"invites"`
+	}
+	if err := json.Unmarshal(listBody, &listEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(listEnv.Invites) != 1 || listEnv.Invites[0].InviteIDHex != inviteID {
+		t.Fatalf("recipient list = %+v, want the one invite", listEnv.Invites)
+	}
+	gotNote, err := base64.StdEncoding.DecodeString(listEnv.Invites[0].NoteB64)
+	if err != nil {
+		t.Fatalf("listed note is not standard base64: %v", err)
+	}
+	if !bytes.Equal(gotNote, note) {
+		t.Fatalf("listed note = %q, want %q", gotNote, note)
+	}
+
+	// Claim still returns only the payload and token, never the note.
+	_, claimBody := e.claim(t, memberTok, inviteID)
+	assertKeys(t, claimBody, "payload_b64", "vault_account_hash_hex", "token_hex")
+
+	// The owner-side list stays unchanged and carries no note.
+	_, vaultBody := sendJSON(t, http.MethodGet, e.srv.URL+"/b2b/vaults/"+b2bVaultA+"/invites", e.ownerA, nil)
+	var vaultEnv map[string][]map[string]json.RawMessage
+	if err := json.Unmarshal(vaultBody, &vaultEnv); err != nil {
+		t.Fatal(err)
+	}
+	items, ok := vaultEnv["invites"]
+	if !ok || len(items) != 1 {
+		t.Fatalf("vault list body = %s, want one invites entry", vaultBody)
+	}
+	assertKeys(t, jsonBytes(t, items[0]), "invite_id_hex", "recipient_person_id_hex", "claimed", "declined")
+}
+
+// An empty or absent note is allowed and stores nothing: the list omits
+// note_b64 rather than returning an empty one.
+func TestB2B_InviteRelay_EmptyOrAbsentNoteAcceptedAndOmitted(t *testing.T) {
+	e := newInviteEnv(t)
+	_, memberTok := e.account(t, b2bMember, 0x0d)
+
+	// Empty note_b64 field.
+	resp, _, body := e.createInvite(t, e.ownerA, b2bMember, []byte("payload one"), []byte{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create invite with empty note: want 200, got %d: %s", resp.StatusCode, body)
+	}
+	// Absent note_b64 field entirely.
+	payloadB64 := base64.StdEncoding.EncodeToString([]byte("payload two"))
+	resp, body = sendJSON(t, http.MethodPost, e.srv.URL+"/b2b/invites", e.ownerA, map[string]string{
+		"recipient_person_id_hex": b2bMember,
+		"payload_b64":             payloadB64,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create invite without note field: want 200, got %d: %s", resp.StatusCode, body)
+	}
+
+	_, listBody := sendJSON(t, http.MethodGet, e.srv.URL+"/b2b/invites", memberTok, nil)
+	var raw struct {
+		Invites []map[string]json.RawMessage `json:"invites"`
+	}
+	if err := json.Unmarshal(listBody, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.Invites) != 2 {
+		t.Fatalf("recipient list = %s, want two invites", listBody)
+	}
+	for _, item := range raw.Invites {
+		if _, ok := item["note_b64"]; ok {
+			t.Fatalf("absent or empty note must be omitted from the list, got %s", listBody)
+		}
+	}
+}
+
+// A malformed or over-cap note is refused before anything is stored.
+func TestB2B_InviteRelay_InvalidNoteRefusedAndStoresNothing(t *testing.T) {
+	e := newInviteEnv(t)
+	_, memberTok := e.account(t, b2bMember, 0x0d)
+
+	payloadB64 := base64.StdEncoding.EncodeToString([]byte("sealed invite payload"))
+	cases := []struct {
+		name string
+		note string
+	}{
+		{name: "malformed base64", note: "not valid base64 !!!"},
+		{name: "over cap", note: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, maxInviteNoteBytes+1))},
+	}
+	for _, tc := range cases {
+		resp, body := sendJSON(t, http.MethodPost, e.srv.URL+"/b2b/invites", e.ownerA, createInviteReq{
+			RecipientPersonIDHex: b2bMember,
+			PayloadB64:           payloadB64,
+			NoteB64:              tc.note,
+		})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s note: want 400, got %d: %s", tc.name, resp.StatusCode, body)
+		}
+	}
+
+	_, listBody := sendJSON(t, http.MethodGet, e.srv.URL+"/b2b/invites", memberTok, nil)
+	var listEnv struct {
+		Invites []inviteWire `json:"invites"`
+	}
+	if err := json.Unmarshal(listBody, &listEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(listEnv.Invites) != 0 {
+		t.Fatalf("a refused note must store nothing, got %+v", listEnv.Invites)
 	}
 }
 
@@ -463,7 +589,7 @@ func TestB2B_InviteRelay_DeclineDeletesThePayloadAndTellsTheOwner(t *testing.T) 
 	_, otherTok := e.account(t, b2bOther, 0x0e)
 
 	payload := []byte("sealed invite payload the recipient will refuse")
-	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, payload)
+	_, inviteID, _ := e.createInvite(t, e.ownerA, b2bMember, payload, nil)
 
 	// Another account cannot decline somebody else's invitation, and the answer is
 	// the same 404 an unknown id gives.
@@ -483,9 +609,27 @@ func TestB2B_InviteRelay_DeclineDeletesThePayloadAndTellsTheOwner(t *testing.T) 
 	}
 
 	// A second, fresh invite, this time actually declined.
-	_, refuseID, _ := e.createInvite(t, e.ownerA, b2bMember, payload)
+	refuseNote := []byte("sealed invite note the recipient will refuse")
+	_, refuseID, _ := e.createInvite(t, e.ownerA, b2bMember, payload, refuseNote)
 	if resp, body := e.decline(t, memberTok, refuseID); resp.StatusCode != http.StatusOK {
 		t.Fatalf("decline: want 200, got %d: %s", resp.StatusCode, body)
+	}
+	// The note is gone with the payload: the tombstone keeps neither.
+	var tombstoneFound bool
+	for _, row := range e.h.Relay().Snapshot() {
+		if hex.EncodeToString(row.ID) != refuseID {
+			continue
+		}
+		tombstoneFound = true
+		if len(row.Payload) != 0 {
+			t.Fatalf("declined invite still carries its payload: %q", row.Payload)
+		}
+		if len(row.Note) != 0 {
+			t.Fatalf("declined invite still carries its note: %q", row.Note)
+		}
+	}
+	if !tombstoneFound {
+		t.Fatalf("declined invite tombstone missing from snapshot: %s", refuseID)
 	}
 
 	// The payload is GONE: no claim can release it, and the answer is the same 404

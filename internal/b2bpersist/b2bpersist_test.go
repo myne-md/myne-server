@@ -81,7 +81,7 @@ func TestB2BStateSurvivesARestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue: %v", err)
 	}
-	inviteID, err := s1.Invites.Put(member, v, []byte("sealed-invite-payload"))
+	inviteID, err := s1.Invites.Put(member, v, []byte("sealed-invite-payload"), []byte("sealed-invite-note"))
 	if err != nil {
 		t.Fatalf("invite: %v", err)
 	}
@@ -132,6 +132,9 @@ func TestB2BStateSurvivesARestart(t *testing.T) {
 	if string(inv.Payload) != "sealed-invite-payload" {
 		t.Fatalf("invite payload did not survive: %q", inv.Payload)
 	}
+	if string(inv.Note) != "sealed-invite-note" {
+		t.Fatalf("invite note did not survive: %q", inv.Note)
+	}
 	row, ok := s2.Profiles.Get(v, profileID)
 	if !ok || string(row.Bytes) != "sealed-myy5-bytes" {
 		t.Fatalf("profile did not survive: ok=%v bytes=%q", ok, row.Bytes)
@@ -151,6 +154,44 @@ func TestB2BStateSurvivesARestart(t *testing.T) {
 	}
 	if epoch, ok := s2.Retirements.HighestRetiredEpoch(v); !ok || epoch != 3 {
 		t.Fatalf("retired epoch did not survive: %d ok=%v", epoch, ok)
+	}
+}
+
+// A persisted invite row written before the note field existed still loads: the
+// missing field is nil, not an error, and the payload is intact.
+func TestLegacyPersistedInviteWithoutNoteLoadsNil(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	id := []byte("0123456789abcdef")
+	recipient := person(2)
+	v := vault(9)
+	raw, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"invites": []map[string]any{{
+			"id":        id,
+			"recipient": recipient[:],
+			"vault":     v[:],
+			"payload":   []byte("legacy-sealed-payload"),
+			"claimed":   false,
+		}},
+	})
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newStores()
+	if _, err := Wire(s, path); err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	var inviteID relay.InviteID
+	copy(inviteID[:], id)
+	inv, err := s.Invites.Claim(recipient, inviteID)
+	if err != nil {
+		t.Fatalf("claim legacy invite: %v", err)
+	}
+	if string(inv.Payload) != "legacy-sealed-payload" {
+		t.Fatalf("legacy invite payload did not load: %q", inv.Payload)
+	}
+	if inv.Note != nil {
+		t.Fatalf("legacy invite without a note field must load a nil note: %q", inv.Note)
 	}
 }
 
