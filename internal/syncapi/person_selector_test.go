@@ -179,7 +179,7 @@ func TestPersonSessionSelectsABoundVault(t *testing.T) {
 }
 
 // The pull half of "a person token authorizes push AND pull": the two routes
-// share `namespaceSession`, and this pins that they actually both use it. A
+// share the shared namespace resolver, and this pins that they actually both use it. A
 // resolver wired into push only would leave every read unauthenticated, which is
 // the worse half of the pair.
 func TestPersonSessionPullsABoundVault(t *testing.T) {
@@ -205,7 +205,7 @@ func TestPersonSessionPullsABoundVault(t *testing.T) {
 // The meta PULL half of the same rule (myne-md/myne#911).
 //
 // The failure this pins, stated as the symptom: the authed GET arm used
-// `h.session` and served `GetMeta(sess.Account)`, so a person session asking for
+// the bare session check and served `GetMeta(sess.Account)`, so a person session asking for
 // `?account=<vault>` was answered from the PERSON namespace, which holds no
 // `vault.meta` at all. Every poll answered 404, so a password change made on one
 // device never reached a second one, and a device whose local frame was dirty

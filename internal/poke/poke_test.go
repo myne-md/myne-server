@@ -5,6 +5,7 @@ package poke
 import (
 	"bufio"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/myne-md/myne-server/internal/auth"
 	"github.com/myne-md/myne-server/internal/gcquota"
 	"github.com/myne-md/myne-server/internal/ids"
+	"github.com/myne-md/myne-server/internal/membership"
 )
 
 func acct(b byte) ids.AccountNumberHash {
@@ -115,16 +117,22 @@ func enrolled(t *testing.T) (*auth.TokenStore, string, ids.AccountNumberHash) {
 	return ts, hex.EncodeToString(res.Token), a
 }
 
-// openStream GETs /sync/poke and returns the live response (caller closes).
-func openStream(t *testing.T, url, token string) *http.Response {
+// openStreamPath GETs a poke URL and returns the live response (caller closes).
+func openStreamPath(t *testing.T, target, token string) *http.Response {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodGet, url+"/sync/poke", nil)
+	req, _ := http.NewRequest(http.MethodGet, target, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// openStream GETs /sync/poke and returns the live response (caller closes).
+func openStream(t *testing.T, url, token string) *http.Response {
+	t.Helper()
+	return openStreamPath(t, url+"/sync/poke", token)
 }
 
 // readLine reads one non-empty line off the SSE stream with a deadline enforced
@@ -244,5 +252,147 @@ func TestHandler_Unauthorized401(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status %d, want 401", resp.StatusCode)
+	}
+}
+
+type pokeBindKey struct {
+	vault  ids.AccountNumberHash
+	person ids.AccountNumberHash
+}
+
+type fakeMembership struct {
+	tokens  map[string]membership.Binding
+	bound   map[pokeBindKey]bool
+	revoked map[ids.DeviceID]bool
+}
+
+func (f fakeMembership) ResolveMember(bearerHex string) (membership.Binding, bool) {
+	b, ok := f.tokens[bearerHex]
+	return b, ok
+}
+
+func (f fakeMembership) DeviceActive(account ids.AccountNumberHash, device ids.DeviceID) bool {
+	if device == (ids.DeviceID{}) || account == (ids.AccountNumberHash{}) {
+		return true
+	}
+	return !f.revoked[device]
+}
+
+func (f fakeMembership) BoundTo(vault, person ids.AccountNumberHash) (bool, bool) {
+	ok := f.bound[pokeBindKey{vault: vault, person: person}]
+	return false, ok
+}
+
+func waitSubscriber(t *testing.T, n *Notifier, a ids.AccountNumberHash, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for n.SubscriberCount(a) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("subscriber count for %x = %d, want %d", a, n.SubscriberCount(a), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestHandler_MembershipTokenReceivesVaultNotify(t *testing.T) {
+	ts, _, _ := enrolled(t)
+	vault := acct(0x77)
+	memberTok := strings.Repeat("77", 32)
+	n := NewNotifier()
+	mem := fakeMembership{tokens: map[string]membership.Binding{
+		memberTok: {Vault: vault},
+	}}
+	mux := http.NewServeMux()
+	NewHandler(n, ts).WithMembership(mem).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp := openStream(t, srv.URL, memberTok)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("membership token status = %d, want 200", resp.StatusCode)
+	}
+	waitSubscriber(t, n, vault, 1)
+	n.Notify(vault)
+	if line := readLine(t, bufio.NewReader(resp.Body)); line != "data:" {
+		t.Fatalf("poke line = %q, want %q", line, "data:")
+	}
+}
+
+func TestHandler_PersonSelectorSubscribesToVaultNamespace(t *testing.T) {
+	ts, personTok, person := enrolled(t)
+	vault := acct(0x88)
+	n := NewNotifier()
+	mem := fakeMembership{bound: map[pokeBindKey]bool{
+		{vault: vault, person: person}: true,
+	}}
+	mux := http.NewServeMux()
+	NewHandler(n, ts).WithMembership(mem).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	target := srv.URL + "/sync/poke?account=" + hex.EncodeToString(vault[:])
+	resp := openStreamPath(t, target, personTok)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("person selector status = %d, want 200", resp.StatusCode)
+	}
+	waitSubscriber(t, n, vault, 1)
+	if n.SubscriberCount(person) != 0 {
+		t.Fatal("person selector subscribed in the person namespace")
+	}
+	n.Notify(vault)
+	if line := readLine(t, bufio.NewReader(resp.Body)); line != "data:" {
+		t.Fatalf("poke line = %q, want %q", line, "data:")
+	}
+}
+
+func TestHandler_UnboundSelector403(t *testing.T) {
+	ts, personTok, _ := enrolled(t)
+	vault := acct(0x88)
+	n := NewNotifier()
+	mux := http.NewServeMux()
+	NewHandler(n, ts).WithMembership(fakeMembership{}).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	target := srv.URL + "/sync/poke?account=" + hex.EncodeToString(vault[:])
+	resp := openStreamPath(t, target, personTok)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unbound selector status = %d, want 403", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "forbidden") {
+		t.Fatalf("unbound selector body = %q, want forbidden", body)
+	}
+}
+
+func TestHandler_RevokedMembershipDeviceRefused(t *testing.T) {
+	ts, _, _ := enrolled(t)
+	vault := acct(0x77)
+	account := acct(0x99)
+	dev := ids.DeviceID{0x03}
+	memberTok := strings.Repeat("78", 32)
+	n := NewNotifier()
+	mem := fakeMembership{
+		tokens: map[string]membership.Binding{
+			memberTok: {Vault: vault, Device: dev, Account: account},
+		},
+		revoked: map[ids.DeviceID]bool{dev: true},
+	}
+	mux := http.NewServeMux()
+	NewHandler(n, ts).WithMembership(mem).Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp := openStream(t, srv.URL, memberTok)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked device status = %d, want 401", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "device_revoked") {
+		t.Fatalf("revoked device body = %q, want device_revoked", body)
 	}
 }

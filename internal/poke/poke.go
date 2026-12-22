@@ -13,13 +13,12 @@
 package poke
 
 import (
-	"encoding/hex"
 	"net/http"
 	"sync"
 	"time"
 
-	"github.com/myne-md/myne-server/internal/auth"
 	"github.com/myne-md/myne-server/internal/ids"
+	"github.com/myne-md/myne-server/internal/vaultns"
 )
 
 // DefaultMaxSubscribersPerAccount bounds concurrent SSE streams per account — an
@@ -111,20 +110,27 @@ func (n *Notifier) SubscriberCount(a ids.AccountNumberHash) int {
 // Handler serves the SSE poke channel.
 type Handler struct {
 	notifier  *Notifier
-	auth      *auth.TokenStore
+	resolver  *vaultns.Resolver
 	rl        RateLimiter // nil = policy disabled
 	heartbeat time.Duration
 }
 
-// NewHandler wires the notifier + token store.
-func NewHandler(n *Notifier, ts *auth.TokenStore) *Handler {
-	return &Handler{notifier: n, auth: ts, heartbeat: DefaultHeartbeatInterval}
+// NewHandler wires the notifier + the shared namespace resolver.
+func NewHandler(n *Notifier, ts vaultns.TokenAuth) *Handler {
+	return &Handler{notifier: n, resolver: vaultns.New(ts), heartbeat: DefaultHeartbeatInterval}
 }
 
 // WithPolicy attaches the shared per-account rate limiter (one token per
 // connection attempt; nil = disabled).
 func (h *Handler) WithPolicy(rl RateLimiter) *Handler {
 	h.rl = rl
+	return h
+}
+
+// WithMembership attaches the B2B membership authority so membership tokens and
+// person selectors subscribe in the vault namespace.
+func (h *Handler) WithMembership(m vaultns.Membership) *Handler {
+	h.resolver.WithMembership(m)
 	return h
 }
 
@@ -150,20 +156,9 @@ func rateReject(w http.ResponseWriter) {
 // "data:\n\n") — no id/version/count/cursor. Between events, a ":hb" comment line
 // every heartbeat interval carries liveness and nothing else. Session-bound.
 func (h *Handler) handlePoke(w http.ResponseWriter, r *http.Request) {
-	const pfx = "Bearer "
-	authz := r.Header.Get("Authorization")
-	if len(authz) <= len(pfx) {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	tok, err := hex.DecodeString(authz[len(pfx):])
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sess, aerr := h.auth.AuthenticateSession(ids.DeviceToken(tok))
-	if aerr != nil {
-		w.WriteHeader(http.StatusUnauthorized)
+	sess, nsCode := h.resolver.NamespaceSession(r)
+	if nsCode != "" {
+		vaultns.WriteRefusal(w, nsCode)
 		return
 	}
 	// One token per connection attempt from the SAME per-account bucket the

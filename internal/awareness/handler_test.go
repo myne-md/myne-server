@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,15 +32,38 @@ func (f fakeAuth) AuthenticateSession(t ids.DeviceToken) (auth.Session, error) {
 	return auth.Session{}, auth.ErrUnauthenticated
 }
 
+type memberBindKey struct {
+	vault  ids.AccountNumberHash
+	person ids.AccountNumberHash
+}
+
 type fakeMembership struct {
-	m map[string]ids.AccountNumberHash
+	m       map[string]ids.AccountNumberHash
+	full    map[string]membership.Binding
+	bound   map[memberBindKey]bool
+	revoked map[ids.DeviceID]bool
 }
 
 func (f fakeMembership) ResolveMember(bearerHex string) (membership.Binding, bool) {
+	if b, ok := f.full[bearerHex]; ok {
+		return b, true
+	}
 	if v, ok := f.m[bearerHex]; ok {
 		return membership.Binding{Vault: v, Role: membership.RoleMember}, true
 	}
 	return membership.Binding{}, false
+}
+
+func (f fakeMembership) DeviceActive(account ids.AccountNumberHash, device ids.DeviceID) bool {
+	if device == (ids.DeviceID{}) || account == (ids.AccountNumberHash{}) {
+		return true
+	}
+	return !f.revoked[device]
+}
+
+func (f fakeMembership) BoundTo(vault, person ids.AccountNumberHash) (bool, bool) {
+	ok := f.bound[memberBindKey{vault: vault, person: person}]
+	return false, ok
 }
 
 type allowAll struct{}
@@ -372,5 +396,209 @@ func TestMembershipTokenAccepted(t *testing.T) {
 	h.handleGet(rec2, getReq.WithContext(ctx))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("membership-token GET = %d, want 200", rec2.Code)
+	}
+}
+
+func TestMembershipAndPersonSelectorFanOut(t *testing.T) {
+	relay := NewRelay()
+	personTok := devToken()
+	memberTok := strings.Repeat("ef", 32)
+	vault := ns(7)
+	person := ns(8)
+	auth := fakeAuth{tokens: map[string]ids.AccountNumberHash{personTok: person}}
+	mem := fakeMembership{
+		m:     map[string]ids.AccountNumberHash{memberTok: vault},
+		bound: map[memberBindKey]bool{{vault: vault, person: person}: true},
+	}
+	h := NewHandler(relay, auth).WithPolicy(allowAll{}).WithMembership(mem)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	room := hexRoom(0xA)
+	vaultHex := hex.EncodeToString(vault[:])
+
+	open := func(token, query string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest("GET", srv.URL+"/sync/awareness?rooms="+room+query, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET status = %d", resp.StatusCode)
+		}
+		return resp
+	}
+	personResp := open(personTok, "&account="+vaultHex)
+	defer personResp.Body.Close()
+	memberResp := open(memberTok, "")
+	defer memberResp.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for relay.SubscriberCount(vault) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("vault namespace subscribers = %d, want 2", relay.SubscriberCount(vault))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	publish := func(token, query string, frame []byte) {
+		t.Helper()
+		body := `{"frames":[{"room_id_hex":"` + room + `","frame_b64":"` + base64.StdEncoding.EncodeToString(frame) + `"}]}`
+		req, _ := http.NewRequest("POST", srv.URL+"/sync/awareness"+query, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST status = %d", resp.StatusCode)
+		}
+	}
+
+	personReader := bufio.NewReader(personResp.Body)
+	memberReader := bufio.NewReader(memberResp.Body)
+
+	fromMember := []byte("from-member")
+	publish(memberTok, "", fromMember)
+	if env := readDataLine(t, personReader); !strings.Contains(env, base64.StdEncoding.EncodeToString(fromMember)) {
+		t.Fatalf("person selector stream missed member frame: %s", env)
+	}
+	if env := readDataLine(t, memberReader); !strings.Contains(env, base64.StdEncoding.EncodeToString(fromMember)) {
+		t.Fatalf("member stream missed own frame: %s", env)
+	}
+
+	fromPerson := []byte("from-person")
+	publish(personTok, "?account="+vaultHex, fromPerson)
+	if env := readDataLine(t, memberReader); !strings.Contains(env, base64.StdEncoding.EncodeToString(fromPerson)) {
+		t.Fatalf("member stream missed person selector frame: %s", env)
+	}
+	if env := readDataLine(t, personReader); !strings.Contains(env, base64.StdEncoding.EncodeToString(fromPerson)) {
+		t.Fatalf("person selector stream missed own frame: %s", env)
+	}
+}
+
+func TestAwarenessRefusesUnboundSelector(t *testing.T) {
+	relay := NewRelay()
+	personTok := devToken()
+	person := ns(8)
+	boundVault := ns(7)
+	otherVault := ns(9)
+	auth := fakeAuth{tokens: map[string]ids.AccountNumberHash{personTok: person}}
+	mem := fakeMembership{
+		bound: map[memberBindKey]bool{{vault: boundVault, person: person}: true},
+	}
+	h := NewHandler(relay, auth).WithPolicy(allowAll{}).WithMembership(mem)
+
+	query := "?rooms=" + hexRoom(0xA) + "&account=" + hex.EncodeToString(otherVault[:])
+	getReq := httptest.NewRequest("GET", "/sync/awareness"+query, nil)
+	getReq.Header.Set("Authorization", "Bearer "+personTok)
+	getRec := httptest.NewRecorder()
+	h.handleGet(getRec, getReq)
+	if getRec.Code != http.StatusForbidden {
+		t.Fatalf("GET unbound selector = %d, want 403", getRec.Code)
+	}
+	if !strings.Contains(getRec.Body.String(), "forbidden") {
+		t.Fatalf("GET refusal body = %q, want forbidden", getRec.Body.String())
+	}
+
+	postReq := httptest.NewRequest("POST", "/sync/awareness?account="+hex.EncodeToString(otherVault[:]), strings.NewReader(`{}`))
+	postReq.Header.Set("Authorization", "Bearer "+personTok)
+	postRec := httptest.NewRecorder()
+	h.handlePost(postRec, postReq)
+	if postRec.Code != http.StatusForbidden {
+		t.Fatalf("POST unbound selector = %d, want 403", postRec.Code)
+	}
+}
+
+func TestAwarenessRefusesRevokedDevice(t *testing.T) {
+	relay := NewRelay()
+	memberTok := strings.Repeat("ef", 32)
+	vault := ns(7)
+	account := ns(8)
+	dev := ids.DeviceID{0x03}
+	mem := fakeMembership{
+		full: map[string]membership.Binding{
+			memberTok: {Vault: vault, Device: dev, Account: account},
+		},
+		revoked: map[ids.DeviceID]bool{dev: true},
+	}
+	h := NewHandler(relay, fakeAuth{}).WithPolicy(allowAll{}).WithMembership(mem)
+
+	getReq := httptest.NewRequest("GET", "/sync/awareness?rooms="+hexRoom(0xA), nil)
+	getReq.Header.Set("Authorization", "Bearer "+memberTok)
+	getRec := httptest.NewRecorder()
+	h.handleGet(getRec, getReq)
+	if getRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET revoked device = %d, want 401", getRec.Code)
+	}
+	if !strings.Contains(getRec.Body.String(), "device_revoked") {
+		t.Fatalf("GET refusal body = %q, want device_revoked", getRec.Body.String())
+	}
+
+	postReq := httptest.NewRequest("POST", "/sync/awareness", strings.NewReader(`{}`))
+	postReq.Header.Set("Authorization", "Bearer "+memberTok)
+	postRec := httptest.NewRecorder()
+	h.handlePost(postRec, postReq)
+	if postRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST revoked device = %d, want 401", postRec.Code)
+	}
+	if !strings.Contains(postRec.Body.String(), "device_revoked") {
+		t.Fatalf("POST refusal body = %q, want device_revoked", postRec.Body.String())
+	}
+}
+
+func TestPostRoomUpdateAck(t *testing.T) {
+	h, relay := newTestHandler()
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	postRooms := func() (int, int) {
+		t.Helper()
+		body := `{"rooms_subscribe":["` + hexRoom(0xB) + `"]}`
+		req, _ := http.NewRequest("POST", srv.URL+"/sync/awareness", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+devToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			OK             bool `json:"ok"`
+			StreamsUpdated int  `json:"streams_updated"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode POST response: %v", err)
+		}
+		if !out.OK {
+			t.Fatalf("ok = false in POST response")
+		}
+		return resp.StatusCode, out.StreamsUpdated
+	}
+
+	if status, updated := postRooms(); status != http.StatusOK || updated != 0 {
+		t.Fatalf("room update with no stream: status=%d updated=%d, want 200 and 0", status, updated)
+	}
+
+	streamResp := openAwarenessStream(t, srv.URL, devToken())
+	defer streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d", streamResp.StatusCode)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for relay.SubscriberCount(ns(1)) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("stream never subscribed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if status, updated := postRooms(); status != http.StatusOK || updated != 1 {
+		t.Fatalf("room update with one stream: status=%d updated=%d, want 200 and 1", status, updated)
 	}
 }

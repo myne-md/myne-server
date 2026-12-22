@@ -169,3 +169,42 @@ func TestConcurrentSubscribePublishUnsubscribe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestUpdateRoomsForTokenCountsAndApplies(t *testing.T) {
+	r := NewRelay()
+	a := ns(1)
+	if got := r.UpdateRoomsForToken(a, "tok-1", []RoomID{room(2)}, nil); got != 0 {
+		t.Fatalf("update with no stream = %d, want 0", got)
+	}
+
+	h1, _ := r.Subscribe(a, 8, 4, []RoomID{room(1)})
+	r.SetToken(a, h1, "tok-1")
+	h2, _ := r.Subscribe(a, 8, 4, []RoomID{room(1)})
+	r.SetToken(a, h2, "tok-1")
+	h3, _ := r.Subscribe(a, 8, 4, []RoomID{room(1)})
+	r.SetToken(a, h3, "tok-2")
+
+	if got := r.UpdateRoomsForToken(a, "tok-1", []RoomID{room(2)}, []RoomID{room(1)}); got != 2 {
+		t.Fatalf("update matched %d streams, want 2", got)
+	}
+	if got := r.UpdateRoomsForToken(a, "unknown", []RoomID{room(2)}, nil); got != 0 {
+		t.Fatalf("update with unknown token = %d, want 0", got)
+	}
+
+	r.Publish(a, room(2), []byte("new-room"))
+	for name, h := range map[string]*Handle{"h1": h1, "h2": h2} {
+		if got := h.Drain(); len(got) != 1 || !bytes.Equal(got[0].Bytes, []byte("new-room")) {
+			t.Fatalf("%s did not receive new room frame, got %v", name, got)
+		}
+	}
+	if got := h3.Drain(); len(got) != 0 {
+		t.Fatalf("other token's stream received updated room, got %v", got)
+	}
+	r.Publish(a, room(1), []byte("old-room"))
+	if got := h1.Drain(); len(got) != 0 {
+		t.Fatalf("h1 still subscribed to removed room, got %v", got)
+	}
+	if got := h3.Drain(); len(got) != 1 || !bytes.Equal(got[0].Bytes, []byte("old-room")) {
+		t.Fatalf("h3 lost its original room, got %v", got)
+	}
+}

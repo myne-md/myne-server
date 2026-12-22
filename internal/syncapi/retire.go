@@ -60,7 +60,7 @@ func (h *Handler) vaultMetaWriteAccount(w http.ResponseWriter, r *http.Request) 
 			return b.Vault, true
 		}
 	}
-	sess, authCode := h.sessionWithCode(r)
+	sess, authCode := h.ns.SessionWithCode(r)
 	if authCode != "" {
 		writeErr(w, http.StatusUnauthorized, authCode)
 		return ids.AccountNumberHash{}, false
@@ -97,7 +97,7 @@ func (h *Handler) vaultMetaPublishAccount(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusForbidden, "forbidden")
 		return ids.AccountNumberHash{}, false
 	}
-	sess, authCode := h.sessionWithCode(r)
+	sess, authCode := h.ns.SessionWithCode(r)
 	if authCode != "" {
 		writeErr(w, http.StatusUnauthorized, authCode)
 		return ids.AccountNumberHash{}, false

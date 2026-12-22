@@ -248,14 +248,16 @@ func (r *Relay) SetToken(namespace ids.AccountNumberHash, h *Handle, token strin
 
 // UpdateRoomsForToken applies a subscription update to every stream in the
 // namespace authenticated with the token (the client's own GET stream), without
-// tearing it.
-func (r *Relay) UpdateRoomsForToken(namespace ids.AccountNumberHash, token string, subscribe, unsubscribe []RoomID) {
+// tearing it. It returns how many open streams were updated, so the client can
+// retry when its GET stream was not registered yet.
+func (r *Relay) UpdateRoomsForToken(namespace ids.AccountNumberHash, token string, subscribe, unsubscribe []RoomID) int {
 	r.mu.Lock()
 	targets := make([]*subscriber, 0, len(r.subs[namespace]))
 	for s := range r.subs[namespace] {
 		targets = append(targets, s)
 	}
 	r.mu.Unlock()
+	updated := 0
 	for _, s := range targets {
 		s.mu.Lock()
 		if s.token == token && !s.closed {
@@ -265,7 +267,9 @@ func (r *Relay) UpdateRoomsForToken(namespace ids.AccountNumberHash, token strin
 			for _, room := range unsubscribe {
 				delete(s.rooms, room)
 			}
+			updated++
 		}
 		s.mu.Unlock()
 	}
+	return updated
 }

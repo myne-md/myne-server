@@ -803,7 +803,7 @@ func NewServer(s store.BlobStore, tokens *auth.TokenStore, authHandler *authapi.
 	// token per connection attempt), plus the notifier's per-account stream cap
 	// and a heartbeat keep-alive — the low-latency layer clients keep open while
 	// unlocked (sync-protocol §8.3 as amended).
-	poke.NewHandler(notifier, tokens).WithPolicy(rl).Register(mux)
+	poke.NewHandler(notifier, tokens).WithPolicy(rl).WithMembership(authHandler).Register(mux)
 	// Live-awareness relay (live-collab, decisions/sync/0657): a separate SSE-down
 	// + POST-up pair carrying opaque frames, on its own account-keyed rate bucket,
 	// with its own (larger) subscriber cap, accepting a device token or a per-vault
