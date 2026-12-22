@@ -59,10 +59,12 @@ const FileName = "b2b.json"
 // is a durability/throughput knob, not a security one.
 const persistDebounce = time.Second
 
-// schemaVersion is the envelope version. A file written by a NEWER binary fails
-// closed on read rather than silently dropping fields it does not understand —
+// schemaVersion is the envelope version. Version 2 adds the optional sealed
+// invite note on persisted invite rows; a version 1 binary refuses a version 2
+// file rather than loading it and silently dropping notes on its next save.
+// A file written by a NEWER binary fails closed on read for the same reason,
 // the same posture auth.json takes (SYNC-30's store-version fail-safe).
-const schemaVersion = 1
+const schemaVersion = 2
 
 // envelope is the on-disk document: all six stores in ONE atomically written file,
 // so they are crash-consistent with each other.
@@ -180,8 +182,8 @@ func (c *Coordinator) load() error {
 		// payloads, sealed profile bytes). A bounded, content-free message only.
 		return errors.New("b2b state corrupt or unparseable; move b2b.json aside to reset collaboration state, or restore a backup")
 	}
-	if env.Version > schemaVersion {
-		return errors.New("b2b state was written by a newer server version than this binary supports; refusing to start")
+	if err := checkSchemaVersion(env.Version, schemaVersion); err != nil {
+		return err
 	}
 	// Bindings FIRST: a membership token is only ever resolved against the binding
 	// table, so loading tokens ahead of bindings would leave them dead rather than
@@ -202,6 +204,17 @@ func (c *Coordinator) load() error {
 		return err
 	}
 	return c.stores.Retirements.Load(env.Retirements)
+}
+
+// checkSchemaVersion refuses a file written by a newer binary than maxVersion,
+// so a downgraded binary fails closed instead of dropping fields it cannot
+// represent. Older files stay readable. The error is bounded and carries no
+// path or input bytes.
+func checkSchemaVersion(fileVersion, maxVersion int) error {
+	if fileVersion > maxVersion {
+		return errors.New("b2b state was written by a newer server version than this binary supports; refusing to start")
+	}
+	return nil
 }
 
 // Save snapshots every store under the coordinator mutex (a consistent cut, one
