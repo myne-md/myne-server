@@ -11,9 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/myne-md/myne-server/internal/auth"
 	"github.com/myne-md/myne-server/internal/ids"
-	"github.com/myne-md/myne-server/internal/membership"
+	"github.com/myne-md/myne-server/internal/vaultns"
 )
 
 // Defaults. The subscriber cap is larger than the poke's single-user 8 because a
@@ -31,16 +30,13 @@ const (
 	MaxPostBodyBytes = 4 << 20
 )
 
-// TokenAuth is the device-token session path (satisfied by *auth.TokenStore).
-type TokenAuth interface {
-	AuthenticateSession(token ids.DeviceToken) (auth.Session, error)
-}
+// TokenAuth is the shared device-token session path (satisfied by
+// *auth.TokenStore).
+type TokenAuth = vaultns.TokenAuth
 
-// MembershipResolver is the B2B per-vault membership seam (satisfied by
+// MembershipResolver is the shared B2B membership seam (satisfied by
 // *authapi.Handler), the same one syncapi uses.
-type MembershipResolver interface {
-	ResolveMember(bearerHex string) (b membership.Binding, ok bool)
-}
+type MembershipResolver = vaultns.Membership
 
 // RateLimiter gates requests per account (nil = disabled); never IP.
 type RateLimiter interface {
@@ -49,21 +45,20 @@ type RateLimiter interface {
 
 // Handler serves the GET/POST /sync/awareness pair.
 type Handler struct {
-	relay      *Relay
-	auth       TokenAuth
-	membership MembershipResolver
-	rl         RateLimiter // the awareness sub-bucket, separate from push/pull
-	heartbeat  time.Duration
-	maxSubs    int
-	frameCap   int
-	batchCap   int
+	relay     *Relay
+	resolver  *vaultns.Resolver
+	rl        RateLimiter // the awareness sub-bucket, separate from push/pull
+	heartbeat time.Duration
+	maxSubs   int
+	frameCap  int
+	batchCap  int
 }
 
-// NewHandler wires the relay + the device-token authenticator.
+// NewHandler wires the relay + the shared namespace resolver.
 func NewHandler(relay *Relay, ts TokenAuth) *Handler {
 	return &Handler{
 		relay:     relay,
-		auth:      ts,
+		resolver:  vaultns.New(ts),
 		heartbeat: DefaultHeartbeat,
 		maxSubs:   DefaultMaxSubscribers,
 		frameCap:  MaxFrameSize,
@@ -74,9 +69,12 @@ func NewHandler(relay *Relay, ts TokenAuth) *Handler {
 // WithPolicy attaches the awareness rate sub-bucket (nil = disabled).
 func (h *Handler) WithPolicy(rl RateLimiter) *Handler { h.rl = rl; return h }
 
-// WithMembership attaches the B2B membership resolver so a member token is
-// accepted on both routes.
-func (h *Handler) WithMembership(m MembershipResolver) *Handler { h.membership = m; return h }
+// WithMembership attaches the B2B membership resolver so member tokens and
+// person selectors resolve to the vault namespace on both routes.
+func (h *Handler) WithMembership(m MembershipResolver) *Handler {
+	h.resolver.WithMembership(m)
+	return h
+}
 
 // WithCaps overrides the subscriber/frame/batch caps (tests + config).
 func (h *Handler) WithCaps(maxSubs, frameCap, batchCap int) *Handler {
@@ -91,31 +89,6 @@ func (h *Handler) WithHeartbeat(d time.Duration) *Handler { h.heartbeat = d; ret
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /sync/awareness", h.handleGet)
 	mux.HandleFunc("POST /sync/awareness", h.handlePost)
-}
-
-// session resolves the bearer token to a vault namespace: the device-token path
-// first, then the per-vault membership resolver.
-func (h *Handler) session(r *http.Request) (auth.Session, bool) {
-	authz := r.Header.Get("Authorization")
-	const pfx = "Bearer "
-	if !strings.HasPrefix(authz, pfx) {
-		return auth.Session{}, false
-	}
-	hexTok := strings.TrimPrefix(authz, pfx)
-	tok, err := hex.DecodeString(hexTok)
-	if err != nil {
-		return auth.Session{}, false
-	}
-	if sess, err := h.auth.AuthenticateSession(ids.DeviceToken(tok)); err == nil {
-		return sess, true
-	}
-	if h.membership != nil {
-		if b, ok := h.membership.ResolveMember(hexTok); ok {
-			vault := b.Vault
-			return auth.Session{Account: vault}, true
-		}
-	}
-	return auth.Session{}, false
 }
 
 func bearerHex(r *http.Request) string {
@@ -156,13 +129,13 @@ func parseRoom(s string) (RoomID, bool) {
 }
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.session(r)
-	if !ok {
-		w.WriteHeader(http.StatusUnauthorized)
+	res, nsCode := h.resolver.Resolve(r)
+	if nsCode != "" {
+		vaultns.WriteRefusal(w, nsCode)
 		return
 	}
 	// One token per connection attempt from the awareness sub-bucket.
-	if h.rl != nil && !h.rl.Allow(sess.Account) {
+	if h.rl != nil && !h.rl.Allow(res.Namespace) {
 		writeError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
@@ -177,13 +150,18 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	handle, ok := h.relay.Subscribe(sess.Account, h.maxSubs, DefaultQueueCap, rooms)
+	handle, ok := h.relay.Subscribe(res.Namespace, h.maxSubs, DefaultQueueCap, rooms)
 	if !ok {
 		writeError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
-	defer h.relay.Unsubscribe(sess.Account, handle)
-	h.relay.SetToken(sess.Account, handle, bearerHex(r))
+	defer h.relay.Unsubscribe(res.Namespace, handle)
+	h.relay.SetIdentity(res.Namespace, handle, Identity{
+		Token:         bearerHex(r),
+		Person:        res.Person,
+		Device:        res.Device,
+		ViaMembership: res.ViaMembership,
+	})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -227,12 +205,12 @@ type postReq struct {
 }
 
 func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
-	sess, ok := h.session(r)
-	if !ok {
-		w.WriteHeader(http.StatusUnauthorized)
+	res, nsCode := h.resolver.Resolve(r)
+	if nsCode != "" {
+		vaultns.WriteRefusal(w, nsCode)
 		return
 	}
-	if h.rl != nil && !h.rl.Allow(sess.Account) {
+	if h.rl != nil && !h.rl.Allow(res.Namespace) {
 		writeError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
@@ -287,16 +265,20 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 		pubs = append(pubs, publish{room: room, frame: frame})
 	}
 
+	streamsUpdated := 0
 	if len(subscribe) > 0 || len(unsubscribe) > 0 {
-		h.relay.UpdateRoomsForToken(sess.Account, bearerHex(r), subscribe, unsubscribe)
+		streamsUpdated = h.relay.UpdateRoomsForToken(res.Namespace, bearerHex(r), subscribe, unsubscribe)
 	}
 	for _, p := range pubs {
-		h.relay.Publish(sess.Account, p.room, p.frame)
+		h.relay.Publish(res.Namespace, p.room, p.frame)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"ok":true}`))
+	_ = json.NewEncoder(w).Encode(struct {
+		OK             bool `json:"ok"`
+		StreamsUpdated int  `json:"streams_updated"`
+	}{OK: true, StreamsUpdated: streamsUpdated})
 }
 
 // encodeEnvelope renders one SSE data line in the {room_id_hex, frame_b64}

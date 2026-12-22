@@ -41,10 +41,18 @@ type subscriber struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	closed    bool
-	// token is the authenticating bearer token (hex), used only to terminate
-	// the stream on member removal; it is NOT a person or device id, so the
-	// relay stays person-agnostic. Empty until SetToken registers it.
+	// token is the authenticating bearer token (hex), used to scope a POST room
+	// update to the connection that owns it and to terminate the stream when the
+	// token is revoked. Empty until SetToken/SetIdentity registers it.
 	token string
+	// person/device/viaMembership are the resolved stream identity recorded at
+	// subscription time. Membership removal terminates by (namespace, person) and
+	// device revocation terminates non-membership streams by (person, device), so
+	// a stream opened with a person device token plus a vault selector closes with
+	// the same event as a stream opened with a membership token.
+	person        ids.AccountNumberHash
+	device        ids.DeviceID
+	viaMembership bool
 }
 
 func (s *subscriber) inRoom(r RoomID) bool {
@@ -206,6 +214,42 @@ func (r *Relay) SubscriberCount(namespace ids.AccountNumberHash) int {
 	return len(r.subs[namespace])
 }
 
+// terminate closes every open stream that matches fn. Targets are collected
+// under the relay lock and matched under each subscriber's own lock, then closed
+// outside both so no observer runs under a held lock.
+func (r *Relay) terminate(targets []*subscriber, match func(*subscriber) bool) {
+	for _, s := range targets {
+		s.mu.Lock()
+		hit := !s.closed && match(s)
+		s.mu.Unlock()
+		if hit {
+			s.closeOnce.Do(func() { close(s.done) })
+		}
+	}
+}
+
+func (r *Relay) allSubscribers() []*subscriber {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var targets []*subscriber
+	for _, m := range r.subs {
+		for s := range m {
+			targets = append(targets, s)
+		}
+	}
+	return targets
+}
+
+func (r *Relay) namespaceSubscribers(namespace ids.AccountNumberHash) []*subscriber {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	targets := make([]*subscriber, 0, len(r.subs[namespace]))
+	for s := range r.subs[namespace] {
+		targets = append(targets, s)
+	}
+	return targets
+}
+
 // TerminateToken closes every open stream (in any namespace) authenticated with
 // the token hex. Called on member removal so the removed member's streams stop at
 // once. It keys on the TOKEN, not a person or device, so the relay holds no
@@ -214,28 +258,57 @@ func (r *Relay) TerminateToken(token string) {
 	if token == "" {
 		return
 	}
-	r.mu.Lock()
-	var targets []*subscriber
-	for _, m := range r.subs {
-		for s := range m {
-			targets = append(targets, s)
-		}
+	r.terminate(r.allSubscribers(), func(s *subscriber) bool {
+		return s.token == token
+	})
+}
+
+// TerminateMember closes every open stream in the vault namespace whose resolved
+// principal is person, whichever credential opened it: a membership-token stream
+// and a person device-token stream selecting the vault both match.
+func (r *Relay) TerminateMember(vault ids.AccountNumberHash, person ids.AccountNumberHash) {
+	r.terminate(r.namespaceSubscribers(vault), func(s *subscriber) bool {
+		return s.person == person
+	})
+}
+
+// TerminateDevice closes every open NON-membership stream (in any namespace)
+// whose resolved principal is account and whose device is device. Membership
+// streams are closed by their token's own revoke observer, so this must not
+// touch unrelated membership streams.
+func (r *Relay) TerminateDevice(account ids.AccountNumberHash, device ids.DeviceID) {
+	r.terminate(r.allSubscribers(), func(s *subscriber) bool {
+		return !s.viaMembership && s.person == account && s.device == device
+	})
+}
+
+// Identity is the resolved stream identity registered on a subscription.
+type Identity struct {
+	Token         string
+	Person        ids.AccountNumberHash
+	Device        ids.DeviceID
+	ViaMembership bool
+}
+
+// SetIdentity records the authenticating bearer token and the resolved
+// principal/device provenance on a stream so member removal and device
+// revocation can terminate it by identity.
+func (r *Relay) SetIdentity(namespace ids.AccountNumberHash, h *Handle, identity Identity) {
+	_ = namespace
+	if h == nil || h.sub == nil {
+		return
 	}
-	r.mu.Unlock()
-	for _, s := range targets {
-		s.mu.Lock()
-		match := s.token == token && !s.closed
-		s.mu.Unlock()
-		if match {
-			s.closeOnce.Do(func() { close(s.done) })
-		}
-	}
+	h.sub.mu.Lock()
+	h.sub.token = identity.Token
+	h.sub.person = identity.Person
+	h.sub.device = identity.Device
+	h.sub.viaMembership = identity.ViaMembership
+	h.sub.mu.Unlock()
 }
 
 // SetToken records the authenticating bearer token (hex) on a stream. It scopes
 // a POST subscription update to the connection that owns it and lets the relay
-// terminate the stream on member removal. It is NOT a person or device id, so the
-// relay stays person-agnostic (SYNC-26).
+// terminate the stream when the token is revoked.
 func (r *Relay) SetToken(namespace ids.AccountNumberHash, h *Handle, token string) {
 	_ = namespace
 	if h == nil || h.sub == nil {
@@ -248,14 +321,16 @@ func (r *Relay) SetToken(namespace ids.AccountNumberHash, h *Handle, token strin
 
 // UpdateRoomsForToken applies a subscription update to every stream in the
 // namespace authenticated with the token (the client's own GET stream), without
-// tearing it.
-func (r *Relay) UpdateRoomsForToken(namespace ids.AccountNumberHash, token string, subscribe, unsubscribe []RoomID) {
+// tearing it. It returns how many open streams were updated, so the client can
+// retry when its GET stream was not registered yet.
+func (r *Relay) UpdateRoomsForToken(namespace ids.AccountNumberHash, token string, subscribe, unsubscribe []RoomID) int {
 	r.mu.Lock()
 	targets := make([]*subscriber, 0, len(r.subs[namespace]))
 	for s := range r.subs[namespace] {
 		targets = append(targets, s)
 	}
 	r.mu.Unlock()
+	updated := 0
 	for _, s := range targets {
 		s.mu.Lock()
 		if s.token == token && !s.closed {
@@ -265,7 +340,9 @@ func (r *Relay) UpdateRoomsForToken(namespace ids.AccountNumberHash, token strin
 			for _, room := range unsubscribe {
 				delete(s.rooms, room)
 			}
+			updated++
 		}
 		s.mu.Unlock()
 	}
+	return updated
 }

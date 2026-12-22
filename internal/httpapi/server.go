@@ -803,7 +803,7 @@ func NewServer(s store.BlobStore, tokens *auth.TokenStore, authHandler *authapi.
 	// token per connection attempt), plus the notifier's per-account stream cap
 	// and a heartbeat keep-alive — the low-latency layer clients keep open while
 	// unlocked (sync-protocol §8.3 as amended).
-	poke.NewHandler(notifier, tokens).WithPolicy(rl).Register(mux)
+	poke.NewHandler(notifier, tokens).WithPolicy(rl).WithMembership(authHandler).Register(mux)
 	// Live-awareness relay (live-collab, decisions/sync/0657): a separate SSE-down
 	// + POST-up pair carrying opaque frames, on its own account-keyed rate bucket,
 	// with its own (larger) subscriber cap, accepting a device token or a per-vault
@@ -814,12 +814,20 @@ func NewServer(s store.BlobStore, tokens *auth.TokenStore, authHandler *authapi.
 		WithMembership(authHandler).
 		WithCaps(awarenessMaxSubs, awareness.MaxFrameSize, awareness.MaxFramesPerPost)
 	// Member removal closes the removed member's open awareness streams at once:
-	// the membership token store reports each revoked token, and the relay
-	// terminates the streams registered under it (it keys on the token, not a
-	// person, so it stays person-agnostic). server-protocol §3.5.
+	// the membership token store reports each revoked token (terminating the
+	// streams registered under it) and the revoked binding (terminating every
+	// stream in the vault whose principal is the removed person, including those
+	// opened with a person device token plus a vault selector). Device revocation
+	// closes membership-token streams through those same token observers and
+	// person device-token streams through the auth handler's observer.
+	// server-protocol §3.5.
 	if mt := authHandler.MemberTokens(); mt != nil {
 		mt.SetOnRevoke(awarenessRelay.TerminateToken)
+		mt.SetOnRevokeBinding(func(vault membership.VaultID, person membership.PersonID) {
+			awarenessRelay.TerminateMember(vault, ids.AccountNumberHash(person))
+		})
 	}
+	authHandler.SetOnDeviceRevoked(awarenessRelay.TerminateDevice)
 	awarenessHandler.Register(mux)
 	// Attachment transport: same per-account rate-limit + a UNIFIED quota — attachment
 	// bytes are added to the blob store's per-account total against one AS17 ceiling

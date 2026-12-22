@@ -18,12 +18,12 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/myne-md/myne-server/internal/auth"
 	"github.com/myne-md/myne-server/internal/ids"
 	"github.com/myne-md/myne-server/internal/membership"
 	"github.com/myne-md/myne-server/internal/store"
+	"github.com/myne-md/myne-server/internal/vaultns"
 )
 
 // MaxBlobSize is the largest ciphertext the push path accepts: the MYA1 attachment
@@ -162,6 +162,9 @@ type Handler struct {
 	membership MembershipAuth
 	// retirements is the namespace-retirement registry (nil = not wired).
 	retirements *store.Retirements
+	// ns is the shared session + vault-namespace resolver used by the sync and
+	// vault.meta routes.
+	ns *vaultns.Resolver
 }
 
 // MembershipAuth is the B2B membership authority as the sync surface needs it.
@@ -219,6 +222,7 @@ type MembershipAuth interface {
 // the vault.meta write on the owner's per-vault token and authorizes retire.
 func (h *Handler) WithMembership(m MembershipAuth) *Handler {
 	h.membership = m
+	h.ns.WithMembership(m)
 	return h
 }
 
@@ -231,7 +235,7 @@ func (h *Handler) WithRetirements(r *store.Retirements) *Handler {
 
 // New returns a sync Handler over the given store + token store.
 func New(s store.BlobStore, ts *auth.TokenStore) *Handler {
-	return &Handler{store: s, auth: ts}
+	return &Handler{store: s, auth: ts, ns: vaultns.New(ts)}
 }
 
 // WithFrozenCheck installs the operator-freeze predicate (MYND-506). It gates PUSH
@@ -476,7 +480,7 @@ func (h *Handler) handleAccountStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "bad_request")
 		return
 	}
-	sess, authCode := h.sessionWithCode(r)
+	sess, authCode := h.ns.SessionWithCode(r)
 	if authCode != "" {
 		writeErr(w, http.StatusUnauthorized, authCode)
 		return
@@ -514,131 +518,6 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// sessionWithCode is session() plus the reason it failed. `session` stays as the
-// boolean form for the call sites that genuinely do not care, so this addition
-// cannot change any of their behaviour by accident.
-func (h *Handler) sessionWithCode(r *http.Request) (auth.Session, string) {
-	authz := r.Header.Get("Authorization")
-	const pfx = "Bearer "
-	if !strings.HasPrefix(authz, pfx) {
-		return auth.Session{}, "unauthenticated"
-	}
-	hexTok := strings.TrimPrefix(authz, pfx)
-	tok, err := hex.DecodeString(hexTok)
-	if err != nil {
-		return auth.Session{}, "unauthenticated"
-	}
-	sess, err := h.auth.AuthenticateSession(ids.DeviceToken(tok))
-	if err == nil {
-		return sess, ""
-	}
-	// B2B member (myne-md/myne#711): a per-vault MEMBERSHIP token authorizes the
-	// vault's sync namespace, so a member with no account of its own can read and
-	// write shared content. The vault.meta write gate (retire.go) still refuses a
-	// member token for the credential blob. The membership token carries no
-	// device id, so member cursors share the zero device slot; that only costs a
-	// re-pull and never a wrong read.
-	if h.membership != nil {
-		if b, ok := h.membership.ResolveMember(hexTok); ok {
-			// One revocation covers every vault (myne-md/myne#911 task 9): the
-			// token still resolves (its binding stands), but the device it was
-			// issued to is gone, so every request it makes is refused the same way
-			// a revoked DEVICE token is. `device_revoked` rather than
-			// `unauthenticated` keeps the client from re-enrolling into an account
-			// whose owner removed it.
-			if b.Device != (ids.DeviceID{}) && b.Account != (ids.AccountNumberHash{}) && !h.membership.DeviceActive(b.Account, ids.DeviceID(b.Device)) {
-				return auth.Session{}, "device_revoked"
-			}
-			return auth.Session{Account: b.Vault}, ""
-		}
-	}
-	return auth.Session{}, auth.FailureCode(err)
-}
-
-// session extracts + validates the bearer token, returning the bound session.
-func (h *Handler) session(r *http.Request) (auth.Session, bool) {
-	sess, code := h.sessionWithCode(r)
-	return sess, code == ""
-}
-
-// requestedNamespace reads the optional `?account=<hex>` selector.
-//
-// Present only on a PERSON session: a member's per-vault token and a vault's own
-// device token already carry their namespace, and neither needs to name one. It
-// is ABSENT on every pre-existing call, which is what keeps the legacy wire byte
-// identical (myne-md/myne#911 task 7).
-//
-// A malformed value is a client error rather than an ignored parameter: silently
-// falling back to the bearer's own namespace would turn a typo into a write to
-// the wrong vault.
-func requestedNamespace(r *http.Request) (ids.AccountNumberHash, bool, bool) {
-	raw := r.URL.Query().Get("account")
-	if raw == "" {
-		return ids.AccountNumberHash{}, false, true
-	}
-	vault, ok := ids.ParseAccountNumberHash(raw)
-	return vault, true, ok
-}
-
-// namespaceRefusalStatus maps a `namespaceSession` code to its HTTP status.
-//
-// The codes are the same closed set the sync surface already speaks; only the
-// status differs, and a refusal that is about AUTHORITY (403) must not be
-// reported as a refusal about IDENTITY (401): a client that reads 401 as "my
-// token died" would re-enrol on a request that was correctly refused.
-func namespaceRefusalStatus(code string) int {
-	switch code {
-	case "forbidden":
-		return http.StatusForbidden
-	case "bad_request":
-		return http.StatusBadRequest
-	default:
-		return http.StatusUnauthorized
-	}
-}
-
-// namespaceSession is sessionWithCode plus the person-selector rule.
-//
-// Three cases, in this order, and the order is the security property:
-//
-//  1. No selector: exactly the pre-task-7 behaviour, so every existing client
-//     and every legacy token (vault device token, per-vault membership token)
-//     is authorized by the same code path it always was.
-//  2. Selector equal to the session's own account: the vault's own device token
-//     naming itself. Authorized without a membership lookup, because a vault
-//     does not need a binding to its own namespace (and could not have one: the
-//     owner binding names a PERSON).
-//  3. Selector different from the session's account: the session is treated as a
-//     PERSON, and the request is authorized only when that person is bound to the
-//     requested vault. An unbound selector is REFUSED, never quietly
-//     reinterpreted as the caller's own namespace; that refusal is the whole
-//     difference between an availability control and a cross-vault read/write.
-func (h *Handler) namespaceSession(r *http.Request) (auth.Session, string) {
-	sess, code := h.sessionWithCode(r)
-	if code != "" {
-		return auth.Session{}, code
-	}
-	vault, hasSelector, ok := requestedNamespace(r)
-	if !hasSelector {
-		return sess, ""
-	}
-	if !ok {
-		return auth.Session{}, "bad_request"
-	}
-	if vault == sess.Account {
-		return sess, ""
-	}
-	if h.membership == nil {
-		return auth.Session{}, "forbidden"
-	}
-	if _, bound := h.membership.BoundTo(vault, sess.Account); !bound {
-		return auth.Session{}, "forbidden"
-	}
-	// The device slot is the person's own: cursors are per (namespace, device),
-	// and a person driving two vaults must not share one cursor across them.
-	return auth.Session{Account: vault, Device: sess.Device}, ""
-}
-
 func parseBlobID(s string) (ids.BlobID, bool) {
 	b, err := hex.DecodeString(s)
 	if err != nil || len(b) != ids.BlobIDLen {
@@ -661,10 +540,10 @@ func parseNonce(s string) ([store.ContentNonceLen]byte, bool) {
 
 func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 	// The namespace is the bearer's own unless a person session names
-	// one (`?account=`, task 7); see `namespaceSession`.
-	sess, nsCode := h.namespaceSession(r)
+	// one (`?account=`, task 7); see `vaultns.NamespaceSession`.
+	sess, nsCode := h.ns.NamespaceSession(r)
 	if nsCode != "" {
-		writeErr(w, namespaceRefusalStatus(nsCode), nsCode)
+		writeErr(w, vaultns.RefusalStatus(nsCode), nsCode)
 		return
 	}
 
@@ -840,10 +719,10 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 	// The namespace is the bearer's own unless a person session names
-	// one (`?account=`, task 7); see `namespaceSession`.
-	sess, nsCode := h.namespaceSession(r)
+	// one (`?account=`, task 7); see `vaultns.NamespaceSession`.
+	sess, nsCode := h.ns.NamespaceSession(r)
 	if nsCode != "" {
-		writeErr(w, namespaceRefusalStatus(nsCode), nsCode)
+		writeErr(w, vaultns.RefusalStatus(nsCode), nsCode)
 		return
 	}
 
@@ -909,10 +788,10 @@ func (h *Handler) handlePull(w http.ResponseWriter, r *http.Request) {
 // Blind relay — the server never inspects the ciphertext.
 func (h *Handler) handleBlob(w http.ResponseWriter, r *http.Request) {
 	// The namespace is the bearer's own unless a person session names
-	// one (`?account=`, task 7); see `namespaceSession`.
-	sess, nsCode := h.namespaceSession(r)
+	// one (`?account=`, task 7); see `vaultns.NamespaceSession`.
+	sess, nsCode := h.ns.NamespaceSession(r)
 	if nsCode != "" {
-		writeErr(w, namespaceRefusalStatus(nsCode), nsCode)
+		writeErr(w, vaultns.RefusalStatus(nsCode), nsCode)
 		return
 	}
 
@@ -971,10 +850,10 @@ func (h *Handler) handleBlob(w http.ResponseWriter, r *http.Request) {
 // entry with empty bytes.
 func (h *Handler) handleBlobs(w http.ResponseWriter, r *http.Request) {
 	// The namespace is the bearer's own unless a person session names
-	// one (`?account=`, task 7); see `namespaceSession`.
-	sess, nsCode := h.namespaceSession(r)
+	// one (`?account=`, task 7); see `vaultns.NamespaceSession`.
+	sess, nsCode := h.ns.NamespaceSession(r)
 	if nsCode != "" {
-		writeErr(w, namespaceRefusalStatus(nsCode), nsCode)
+		writeErr(w, vaultns.RefusalStatus(nsCode), nsCode)
 		return
 	}
 
@@ -1104,7 +983,7 @@ func (h *Handler) handleMeta(w http.ResponseWriter, r *http.Request) {
 		}
 		var account ids.AccountNumberHash
 		var ok bool
-		vault, hasSelector, parsed := requestedNamespace(r)
+		vault, hasSelector, parsed := vaultns.RequestedNamespace(r)
 		if hasSelector {
 			if !parsed {
 				writeErr(w, http.StatusBadRequest, "bad_request")
@@ -1152,7 +1031,7 @@ func (h *Handler) handleMeta(w http.ResponseWriter, r *http.Request) {
 		// cycle to pick up a password-side change made on another device. A vault
 		// device token asks for its own namespace; a PERSON session names the
 		// vault with `?account=` (myne-md/myne#911 task 7), which is why this arm
-		// goes through `namespaceSession` and not `session`.
+		// goes through `vaultns.NamespaceSession` and not the bare session check.
 		//
 		// The selector must be resolved HERE and not ignored: a person session's
 		// own account holds no `vault.meta` (the person namespace carries no
@@ -1165,13 +1044,13 @@ func (h *Handler) handleMeta(w http.ResponseWriter, r *http.Request) {
 		//
 		// NOT behind the pre-auth limiter: this is an authenticated read of data
 		// the caller is bound to, rate-limited like the other sync routes.
-		if _, hasSession := h.session(r); hasSession {
-			sess, nsCode := h.namespaceSession(r)
+		if _, hasSession := h.ns.Session(r); hasSession {
+			sess, nsCode := h.ns.NamespaceSession(r)
 			if nsCode != "" {
 				// A refused selector is REFUSED, never retried as a pre-auth
 				// fetch: `403` says "not yours" and `400` says "malformed", and
 				// neither may become "here is whatever the query names".
-				writeErr(w, namespaceRefusalStatus(nsCode), nsCode)
+				writeErr(w, vaultns.RefusalStatus(nsCode), nsCode)
 				return
 			}
 			if h.rl != nil && !h.rl.Allow(sess.Account) {

@@ -166,6 +166,12 @@ type Handler struct {
 	// for the mem backend (no persistence).
 	onAuthChange func()
 
+	// onDeviceRevoked, when set, is called after a device revocation has retired
+	// the registry row and checked member tokens. The live-awareness relay uses it
+	// to close device-token streams in every vault namespace the device selected.
+	// nil = no observer (mem/test default).
+	onDeviceRevoked func(account ids.AccountNumberHash, device ids.DeviceID)
+
 	// frozen / maxDevices are the operator enforcement gates (MYND-506), injected as
 	// closures over the accounts store so this package stays decoupled. frozen blocks
 	// enrollment token-minting for a frozen account; maxDevices returns the account's
@@ -201,6 +207,12 @@ func (h *Handler) DeleteAccount(account ids.AccountNumberHash) {
 
 // SetOnChange installs the persistence save hook (the authpersist coordinator's Save).
 func (h *Handler) SetOnChange(fn func()) { h.onAuthChange = fn }
+
+// SetOnDeviceRevoked installs the observer called after a device is revoked.
+// The live-awareness relay closes the revoked device's open streams from it.
+func (h *Handler) SetOnDeviceRevoked(fn func(account ids.AccountNumberHash, device ids.DeviceID)) {
+	h.onDeviceRevoked = fn
+}
 
 // maybeSave fires the persistence hook iff a mutation occurred. It is the body of a
 // `defer h.maybeSave(&doSave)` that MUST be registered BEFORE `defer h.mu.Unlock()` so
@@ -1287,6 +1299,9 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.mu.Unlock()
+	if h.onDeviceRevoked != nil {
+		h.onDeviceRevoked(sess.Account, device)
+	}
 	doSave = true
 	writeJSON(w, map[string]bool{"ok": true})
 }
