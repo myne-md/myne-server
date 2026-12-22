@@ -208,3 +208,111 @@ func TestUpdateRoomsForTokenCountsAndApplies(t *testing.T) {
 		t.Fatalf("h3 lost its original room, got %v", got)
 	}
 }
+
+func doneClosed(h *Handle) bool {
+	select {
+	case <-h.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func TestTerminateMemberClosesBothStreamKindsInThatVault(t *testing.T) {
+	r := NewRelay()
+	vault := ns(1)
+	otherVault := ns(2)
+	person := ns(0x10)
+	other := ns(0x11)
+
+	deviceStream, _ := r.Subscribe(vault, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(vault, deviceStream, Identity{
+		Token:  "device-tok",
+		Person: person,
+		Device: ids.DeviceID{1},
+	})
+	memberStream, _ := r.Subscribe(vault, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(vault, memberStream, Identity{
+		Token:         "member-tok",
+		Person:        person,
+		Device:        ids.DeviceID{2},
+		ViaMembership: true,
+	})
+	otherPerson, _ := r.Subscribe(vault, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(vault, otherPerson, Identity{
+		Token:         "other-person-tok",
+		Person:        other,
+		Device:        ids.DeviceID{3},
+		ViaMembership: true,
+	})
+	otherVaultStream, _ := r.Subscribe(otherVault, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(otherVault, otherVaultStream, Identity{
+		Token:  "other-vault-tok",
+		Person: person,
+		Device: ids.DeviceID{1},
+	})
+
+	r.TerminateMember(vault, person)
+
+	if !doneClosed(deviceStream) {
+		t.Fatal("person device-token stream selecting the vault must close on member removal")
+	}
+	if !doneClosed(memberStream) {
+		t.Fatal("membership-token stream in the vault must close on member removal")
+	}
+	if doneClosed(otherPerson) {
+		t.Fatal("another person's stream must not close on member removal")
+	}
+	if doneClosed(otherVaultStream) {
+		t.Fatal("the same person's stream in another vault must not close")
+	}
+}
+
+func TestTerminateDeviceClosesDeviceStreamsNotMembershipStreams(t *testing.T) {
+	r := NewRelay()
+	own := ns(1)
+	selected := ns(2)
+	account := ns(0x20)
+	otherAccount := ns(0x21)
+	device := ids.DeviceID{1}
+	otherDevice := ids.DeviceID{2}
+
+	ownStream, _ := r.Subscribe(own, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(own, ownStream, Identity{Token: "dev-1", Person: account, Device: device})
+	selectedStream, _ := r.Subscribe(selected, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(selected, selectedStream, Identity{Token: "dev-1", Person: account, Device: device})
+	memberStream, _ := r.Subscribe(selected, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(selected, memberStream, Identity{
+		Token:         "member-tok",
+		Person:        account,
+		Device:        device,
+		ViaMembership: true,
+	})
+	otherDeviceStream, _ := r.Subscribe(own, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(own, otherDeviceStream, Identity{Token: "dev-2", Person: account, Device: otherDevice})
+	otherAccountStream, _ := r.Subscribe(own, 8, 4, []RoomID{room(1)})
+	r.SetIdentity(own, otherAccountStream, Identity{Token: "dev-3", Person: otherAccount, Device: device})
+
+	r.TerminateDevice(account, device)
+
+	if !doneClosed(ownStream) {
+		t.Fatal("device stream in its own namespace must close on device revocation")
+	}
+	if !doneClosed(selectedStream) {
+		t.Fatal("device stream selecting a vault must close on device revocation")
+	}
+	if doneClosed(memberStream) {
+		t.Fatal("membership stream must not be touched by TerminateDevice")
+	}
+	if doneClosed(otherDeviceStream) {
+		t.Fatal("another device's stream must not close on device revocation")
+	}
+	if doneClosed(otherAccountStream) {
+		t.Fatal("another account's stream with the same device id must not close")
+	}
+
+	r.TerminateToken("member-tok")
+	if !doneClosed(memberStream) {
+		t.Fatal("membership stream must still close when its token is revoked")
+	}
+}

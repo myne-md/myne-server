@@ -106,3 +106,29 @@ func TestDeviceAttributionSurvivesSnapshotAndLoad(t *testing.T) {
 		t.Fatalf("a legacy row must load as unattributable, got %x", b.Device[:])
 	}
 }
+
+func TestRevokeBindingObserverFiresWithoutOutstandingTokens(t *testing.T) {
+	tbl := New()
+	vault := ids.AccountNumberHash{1}
+	person := PersonID{2}
+	if err := tbl.BindOwner(vault, PersonID{9}); err != nil {
+		t.Fatalf("BindOwner: %v", err)
+	}
+	if err := tbl.BindMember(vault, person); err != nil {
+		t.Fatalf("BindMember: %v", err)
+	}
+	ts := NewTokenStore(tbl)
+
+	var gotVault VaultID
+	var gotPerson PersonID
+	calls := 0
+	ts.SetOnRevokeBinding(func(v VaultID, p PersonID) {
+		calls++
+		gotVault, gotPerson = v, p
+	})
+	ts.Revoke(vault, person)
+
+	if calls != 1 || gotVault != vault || gotPerson != person {
+		t.Fatalf("binding observer got calls=%d vault=%x person=%x, want 1 %x %x", calls, gotVault, gotPerson, vault, person)
+	}
+}

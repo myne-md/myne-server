@@ -264,3 +264,123 @@ func TestWriteRefusalEnvelope(t *testing.T) {
 		t.Fatalf("body = %q, want forbidden error envelope", rec.Body.String())
 	}
 }
+
+func TestResolveIdentity(t *testing.T) {
+	const (
+		personToken = "bb"
+		memberToken = "cc"
+	)
+	repeat := func(s string) string { return strings.Repeat(s, 32) }
+	vault := acct(0x5a)
+	person := acct(0x77)
+	memberAccount := acct(0x99)
+	personDevice := ids.DeviceID{0x02}
+	memberDevice := ids.DeviceID{0x03}
+
+	tokens := fakeTokens{sessions: map[string]auth.Session{
+		repeat(personToken): {Account: person, Device: personDevice},
+	}}
+	mem := &fakeMembership{
+		tokens: map[string]membership.Binding{
+			repeat(memberToken): {
+				Vault:   vault,
+				Person:  membership.PersonID(person),
+				Device:  memberDevice,
+				Account: memberAccount,
+			},
+		},
+		bindings: map[bindKey]bool{
+			{vault: vault, person: person}: true,
+		},
+		inactive: map[deviceKey]bool{},
+	}
+	r := New(tokens).WithMembership(mem)
+
+	t.Run("device token no selector", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/sync/pull?cursor=0", nil)
+		req.Header.Set("Authorization", "Bearer "+repeat(personToken))
+		res, code := r.Resolve(req)
+		if code != "" {
+			t.Fatalf("Resolve code = %q, want success", code)
+		}
+		if res.Session.Account != person || res.Session.Device != personDevice {
+			t.Fatalf("session = %+v, want account %x device %x", res.Session, person, personDevice)
+		}
+		if res.Namespace != person || res.Person != person || res.Device != personDevice {
+			t.Fatalf("resolved namespace=%x person=%x device=%x, want own account/device", res.Namespace, res.Person, res.Device)
+		}
+		if res.ViaMembership {
+			t.Fatal("a device token must not resolve via membership")
+		}
+	})
+
+	t.Run("device token with bound selector keeps person identity", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/sync/pull?cursor=0&account="+hex.EncodeToString(vault[:]), nil)
+		req.Header.Set("Authorization", "Bearer "+repeat(personToken))
+		res, code := r.Resolve(req)
+		if code != "" {
+			t.Fatalf("Resolve code = %q, want success", code)
+		}
+		if res.Namespace != vault {
+			t.Fatalf("namespace = %x, want vault %x", res.Namespace, vault)
+		}
+		if res.Person != person {
+			t.Fatalf("person = %x, want selecting account %x", res.Person, person)
+		}
+		if res.Device != personDevice {
+			t.Fatalf("device = %x, want session device %x", res.Device, personDevice)
+		}
+		if res.Session.Account != vault || res.Session.Device != personDevice {
+			t.Fatalf("session = %+v, want vault %x device %x", res.Session, vault, personDevice)
+		}
+		if res.ViaMembership {
+			t.Fatal("a device token must not resolve via membership")
+		}
+	})
+
+	t.Run("membership token carries binding identity", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/sync/pull?cursor=0", nil)
+		req.Header.Set("Authorization", "Bearer "+repeat(memberToken))
+		res, code := r.Resolve(req)
+		if code != "" {
+			t.Fatalf("Resolve code = %q, want success", code)
+		}
+		if res.Namespace != vault || res.Session.Account != vault {
+			t.Fatalf("namespace = %x session account = %x, want vault %x", res.Namespace, res.Session.Account, vault)
+		}
+		if res.Person != person {
+			t.Fatalf("person = %x, want binding person %x", res.Person, person)
+		}
+		if res.Device != memberDevice {
+			t.Fatalf("device = %x, want binding device %x", res.Device, memberDevice)
+		}
+		if !res.ViaMembership {
+			t.Fatal("a membership token must resolve via membership")
+		}
+		if res.Session.Device != (ids.DeviceID{}) {
+			t.Fatalf("membership session device = %x, want zero to preserve sync behaviour", res.Session.Device)
+		}
+	})
+
+	t.Run("membership token selector validates against bound vault", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/sync/pull?cursor=0&account="+hex.EncodeToString(vault[:]), nil)
+		req.Header.Set("Authorization", "Bearer "+repeat(memberToken))
+		if _, code := r.Resolve(req); code != "" {
+			t.Fatalf("bound vault selector code = %q, want success", code)
+		}
+		otherVault := acct(0x88)
+		for _, tc := range []struct {
+			selector string
+			want     string
+		}{
+			{"zzzz", CodeBadRequest},
+			{hex.EncodeToString(otherVault[:]), CodeForbidden},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/sync/pull?cursor=0&account="+tc.selector, nil)
+			req.Header.Set("Authorization", "Bearer "+repeat(memberToken))
+			if _, code := r.Resolve(req); code != tc.want {
+				t.Fatalf("selector %q code = %q, want %q", tc.selector, code, tc.want)
+			}
+		}
+	})
+}

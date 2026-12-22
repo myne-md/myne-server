@@ -73,23 +73,49 @@ func (r *Resolver) WithMembership(m Membership) *Resolver {
 	return r
 }
 
-// SessionWithCode authenticates the bearer credential and returns the session
-// plus the closed failure code ("" on success). It accepts a device token first,
-// then a per-vault membership token whose issuing device must still be active.
-func (r *Resolver) SessionWithCode(req *http.Request) (auth.Session, string) {
+// Resolved is the full identity resolution of one request: the session the
+// sync routes act with, the vault namespace the request may act on, and the
+// principal/device provenance the live streams terminate by.
+type Resolved struct {
+	// Session is the session the sync routes act with; its Account is the
+	// resolved vault namespace and a person device session keeps its Device.
+	Session auth.Session
+	// Namespace is the resolved vault namespace (the storage and rate-limit key).
+	Namespace ids.AccountNumberHash
+	// Person is the resolved principal: the person account behind a selected
+	// device session, or the binding's person for a membership token.
+	Person ids.AccountNumberHash
+	// Device is the device behind the credential: the session device for a
+	// device token, or the binding's issuing device for a membership token.
+	Device ids.DeviceID
+	// ViaMembership reports whether the credential is a per-vault membership
+	// token rather than a device session.
+	ViaMembership bool
+}
+
+// resolveBearer authenticates the bearer credential (device token first, then a
+// per-vault membership token whose issuing device must still be active) without
+// applying any `?account=` selector. The returned Session is the pre-selector
+// session, so SessionWithCode keeps its existing behaviour.
+func (r *Resolver) resolveBearer(req *http.Request) (Resolved, string) {
 	authz := req.Header.Get("Authorization")
 	const pfx = "Bearer "
 	if !strings.HasPrefix(authz, pfx) {
-		return auth.Session{}, CodeUnauthenticated
+		return Resolved{}, CodeUnauthenticated
 	}
 	hexTok := strings.TrimPrefix(authz, pfx)
 	tok, err := hex.DecodeString(hexTok)
 	if err != nil {
-		return auth.Session{}, CodeUnauthenticated
+		return Resolved{}, CodeUnauthenticated
 	}
 	sess, err := r.tokens.AuthenticateSession(ids.DeviceToken(tok))
 	if err == nil {
-		return sess, ""
+		return Resolved{
+			Session:   sess,
+			Namespace: sess.Account,
+			Person:    sess.Account,
+			Device:    sess.Device,
+		}, ""
 	}
 	// B2B member (myne-md/myne#711): a per-vault MEMBERSHIP token authorizes the
 	// vault's sync namespace, so a member with no account of its own can read and
@@ -103,12 +129,26 @@ func (r *Resolver) SessionWithCode(req *http.Request) (auth.Session, string) {
 			// `device_revoked` rather than `unauthenticated` keeps the client from
 			// re-enrolling into an account whose owner removed it.
 			if b.Device != (ids.DeviceID{}) && b.Account != (ids.AccountNumberHash{}) && !r.membership.DeviceActive(b.Account, ids.DeviceID(b.Device)) {
-				return auth.Session{}, CodeDeviceRevoked
+				return Resolved{}, CodeDeviceRevoked
 			}
-			return auth.Session{Account: b.Vault}, ""
+			return Resolved{
+				Session:       auth.Session{Account: b.Vault},
+				Namespace:     b.Vault,
+				Person:        ids.AccountNumberHash(b.Person),
+				Device:        ids.DeviceID(b.Device),
+				ViaMembership: true,
+			}, ""
 		}
 	}
-	return auth.Session{}, auth.FailureCode(err)
+	return Resolved{}, auth.FailureCode(err)
+}
+
+// SessionWithCode authenticates the bearer credential and returns the session
+// plus the closed failure code ("" on success). It accepts a device token first,
+// then a per-vault membership token whose issuing device must still be active.
+func (r *Resolver) SessionWithCode(req *http.Request) (auth.Session, string) {
+	res, code := r.resolveBearer(req)
+	return res.Session, code
 }
 
 // Session authenticates the bearer credential without applying a namespace
@@ -157,32 +197,52 @@ func WriteRefusal(w http.ResponseWriter, code string) {
 	}{ErrorCode: code})
 }
 
+// Resolve authenticates the bearer and applies the selector rules described in
+// the package comment, returning the full identity resolution. A membership
+// token's selector, if present, must be well-formed and name its bound vault; a
+// device token may select its own account or any vault its account is bound to.
+func (r *Resolver) Resolve(req *http.Request) (Resolved, string) {
+	res, code := r.resolveBearer(req)
+	if code != "" {
+		return Resolved{}, code
+	}
+	vault, hasSelector, ok := RequestedNamespace(req)
+	if !hasSelector {
+		return res, ""
+	}
+	if !ok {
+		return Resolved{}, CodeBadRequest
+	}
+	if res.ViaMembership {
+		if vault != res.Namespace {
+			return Resolved{}, CodeForbidden
+		}
+		return res, ""
+	}
+	if vault == res.Namespace {
+		return res, ""
+	}
+	if r.membership == nil {
+		return Resolved{}, CodeForbidden
+	}
+	if _, bound := r.membership.BoundTo(vault, res.Person); !bound {
+		return Resolved{}, CodeForbidden
+	}
+	// The device slot is the person's own: cursors are per (namespace, device),
+	// and a person driving two vaults must not share one cursor across them.
+	res.Namespace = vault
+	res.Session = auth.Session{Account: vault, Device: res.Device}
+	return res, ""
+}
+
 // NamespaceSession authenticates the bearer and applies the selector rules
 // described in the package comment. On success the returned session's Account is
 // the resolved vault namespace; a person session's Device is preserved so cursors
 // stay per namespace and device.
 func (r *Resolver) NamespaceSession(req *http.Request) (auth.Session, string) {
-	sess, code := r.SessionWithCode(req)
+	res, code := r.Resolve(req)
 	if code != "" {
 		return auth.Session{}, code
 	}
-	vault, hasSelector, ok := RequestedNamespace(req)
-	if !hasSelector {
-		return sess, ""
-	}
-	if !ok {
-		return auth.Session{}, CodeBadRequest
-	}
-	if vault == sess.Account {
-		return sess, ""
-	}
-	if r.membership == nil {
-		return auth.Session{}, CodeForbidden
-	}
-	if _, bound := r.membership.BoundTo(vault, sess.Account); !bound {
-		return auth.Session{}, CodeForbidden
-	}
-	// The device slot is the person's own: cursors are per (namespace, device),
-	// and a person driving two vaults must not share one cursor across them.
-	return auth.Session{Account: vault, Device: sess.Device}, ""
+	return res.Session, ""
 }

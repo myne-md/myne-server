@@ -22,11 +22,12 @@ const tokenLen = 32
 // one vault for exactly one person, so removing a member revokes that person's
 // access to that vault and nothing else (decisions/protocol/0599).
 type TokenStore struct {
-	mu       sync.RWMutex
-	byToken  map[string]Binding
-	table    *Table
-	onRevoke func(tokenHex string)
-	onChange func()
+	mu              sync.RWMutex
+	byToken         map[string]Binding
+	table           *Table
+	onRevoke        func(tokenHex string)
+	onRevokeBinding func(vault VaultID, person PersonID)
+	onChange        func()
 }
 
 // SetOnRevoke installs an observer called with each revoked token's hex when
@@ -35,6 +36,16 @@ type TokenStore struct {
 func (s *TokenStore) SetOnRevoke(fn func(tokenHex string)) {
 	s.mu.Lock()
 	s.onRevoke = fn
+	s.mu.Unlock()
+}
+
+// SetOnRevokeBinding installs an observer called with the revoked binding's
+// (vault, person) whenever Revoke removes a binding's tokens. The live-awareness
+// relay uses it to close streams opened with a person device token plus a vault
+// selector, which never carried a membership token to revoke.
+func (s *TokenStore) SetOnRevokeBinding(fn func(vault VaultID, person PersonID)) {
+	s.mu.Lock()
+	s.onRevokeBinding = fn
 	s.mu.Unlock()
 }
 
@@ -142,6 +153,7 @@ func (s *TokenStore) Revoke(vault VaultID, person PersonID) {
 		}
 	}
 	onRevoke := s.onRevoke
+	onRevokeBinding := s.onRevokeBinding
 	s.mu.Unlock()
 	// A revocation changes what a restart must reproduce: the token is gone, and if
 	// that were only in RAM, a restart would resurrect a credential the owner
@@ -155,5 +167,11 @@ func (s *TokenStore) Revoke(vault VaultID, person PersonID) {
 		for _, tok := range revoked {
 			onRevoke(tok)
 		}
+	}
+	// The binding observer fires even when no token was outstanding: a stream
+	// opened with a person device token plus this vault selector carries no
+	// membership token and must still close on the removal.
+	if onRevokeBinding != nil {
+		onRevokeBinding(vault, person)
 	}
 }

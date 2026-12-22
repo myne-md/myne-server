@@ -602,3 +602,100 @@ func TestPostRoomUpdateAck(t *testing.T) {
 		t.Fatalf("room update with one stream: status=%d updated=%d, want 200 and 1", status, updated)
 	}
 }
+
+type identityAuth map[string]auth.Session
+
+func (f identityAuth) AuthenticateSession(t ids.DeviceToken) (auth.Session, error) {
+	if sess, ok := f[hex.EncodeToString(t)]; ok {
+		return sess, nil
+	}
+	return auth.Session{}, auth.ErrUnauthenticated
+}
+
+func assertStreamCloses(t *testing.T, resp *http.Response) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream did not close after termination")
+	}
+}
+
+func TestMemberRemovalTerminatesSelectedVaultPersonStream(t *testing.T) {
+	relay := NewRelay()
+	personTok := devToken()
+	person := ns(8)
+	vault := ns(7)
+	personDevice := ids.DeviceID{0x02}
+	auth := identityAuth{personTok: {Account: person, Device: personDevice}}
+	mem := fakeMembership{
+		bound: map[memberBindKey]bool{{vault: vault, person: person}: true},
+	}
+	h := NewHandler(relay, auth).WithPolicy(allowAll{}).WithMembership(mem)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/sync/awareness?rooms="+hexRoom(0xA)+"&account="+hex.EncodeToString(vault[:]), nil)
+	req.Header.Set("Authorization", "Bearer "+personTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", resp.StatusCode)
+	}
+	for i := 0; i < 100 && relay.SubscriberCount(vault) == 0; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if relay.SubscriberCount(vault) != 1 {
+		t.Fatal("selected-vault person stream never subscribed")
+	}
+
+	relay.TerminateMember(vault, person)
+	assertStreamCloses(t, resp)
+}
+
+func TestDeviceRevocationTerminatesDeviceStream(t *testing.T) {
+	relay := NewRelay()
+	personTok := devToken()
+	person := ns(8)
+	vault := ns(7)
+	personDevice := ids.DeviceID{0x03}
+	auth := identityAuth{personTok: {Account: person, Device: personDevice}}
+	mem := fakeMembership{
+		bound: map[memberBindKey]bool{{vault: vault, person: person}: true},
+	}
+	h := NewHandler(relay, auth).WithPolicy(allowAll{}).WithMembership(mem)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/sync/awareness?rooms="+hexRoom(0xA)+"&account="+hex.EncodeToString(vault[:]), nil)
+	req.Header.Set("Authorization", "Bearer "+personTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", resp.StatusCode)
+	}
+	for i := 0; i < 100 && relay.SubscriberCount(vault) == 0; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if relay.SubscriberCount(vault) != 1 {
+		t.Fatal("person device stream never subscribed")
+	}
+
+	relay.TerminateDevice(person, personDevice)
+	assertStreamCloses(t, resp)
+}

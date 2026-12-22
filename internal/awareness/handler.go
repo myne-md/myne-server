@@ -129,13 +129,13 @@ func parseRoom(s string) (RoomID, bool) {
 }
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
-	sess, nsCode := h.resolver.NamespaceSession(r)
+	res, nsCode := h.resolver.Resolve(r)
 	if nsCode != "" {
 		vaultns.WriteRefusal(w, nsCode)
 		return
 	}
 	// One token per connection attempt from the awareness sub-bucket.
-	if h.rl != nil && !h.rl.Allow(sess.Account) {
+	if h.rl != nil && !h.rl.Allow(res.Namespace) {
 		writeError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
@@ -150,13 +150,18 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	handle, ok := h.relay.Subscribe(sess.Account, h.maxSubs, DefaultQueueCap, rooms)
+	handle, ok := h.relay.Subscribe(res.Namespace, h.maxSubs, DefaultQueueCap, rooms)
 	if !ok {
 		writeError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
-	defer h.relay.Unsubscribe(sess.Account, handle)
-	h.relay.SetToken(sess.Account, handle, bearerHex(r))
+	defer h.relay.Unsubscribe(res.Namespace, handle)
+	h.relay.SetIdentity(res.Namespace, handle, Identity{
+		Token:         bearerHex(r),
+		Person:        res.Person,
+		Device:        res.Device,
+		ViaMembership: res.ViaMembership,
+	})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -200,12 +205,12 @@ type postReq struct {
 }
 
 func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
-	sess, nsCode := h.resolver.NamespaceSession(r)
+	res, nsCode := h.resolver.Resolve(r)
 	if nsCode != "" {
 		vaultns.WriteRefusal(w, nsCode)
 		return
 	}
-	if h.rl != nil && !h.rl.Allow(sess.Account) {
+	if h.rl != nil && !h.rl.Allow(res.Namespace) {
 		writeError(w, http.StatusTooManyRequests, "rate")
 		return
 	}
@@ -262,10 +267,10 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	streamsUpdated := 0
 	if len(subscribe) > 0 || len(unsubscribe) > 0 {
-		streamsUpdated = h.relay.UpdateRoomsForToken(sess.Account, bearerHex(r), subscribe, unsubscribe)
+		streamsUpdated = h.relay.UpdateRoomsForToken(res.Namespace, bearerHex(r), subscribe, unsubscribe)
 	}
 	for _, p := range pubs {
-		h.relay.Publish(sess.Account, p.room, p.frame)
+		h.relay.Publish(res.Namespace, p.room, p.frame)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
