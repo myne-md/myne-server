@@ -178,7 +178,8 @@ func TestLegacyPersistedInviteWithoutNoteLoadsNil(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ := newStores()
-	if _, err := Wire(s, path); err != nil {
+	c, err := Wire(s, path)
+	if err != nil {
 		t.Fatalf("wire: %v", err)
 	}
 	var inviteID relay.InviteID
@@ -192,6 +193,61 @@ func TestLegacyPersistedInviteWithoutNoteLoadsNil(t *testing.T) {
 	}
 	if inv.Note != nil {
 		t.Fatalf("legacy invite without a note field must load a nil note: %q", inv.Note)
+	}
+	// A save after loading the legacy file writes the current schema version.
+	c.Save()
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	var saved struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse saved file: %v", err)
+	}
+	if saved.Version != 2 {
+		t.Fatalf("saved legacy file version = %d, want 2", saved.Version)
+	}
+}
+
+// A fresh save writes the current schema version.
+func TestFreshSaveWritesCurrentSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	s, _ := newStores()
+	c, err := Wire(s, path)
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	s.Membership.BindOwner(vault(9), person(1))
+	c.Save()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	var saved struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse saved file: %v", err)
+	}
+	if saved.Version != 2 {
+		t.Fatalf("fresh save version = %d, want 2", saved.Version)
+	}
+}
+
+// The schema guard is checked against a simulated older binary as well as this
+// one: a v1 binary refuses a v2 file rather than dropping notes, this binary
+// refuses a v3 file, and a v1 file still loads.
+func TestCheckSchemaVersion(t *testing.T) {
+	if err := checkSchemaVersion(2, 1); err == nil {
+		t.Fatal("an older binary must refuse a version 2 file rather than drop notes")
+	}
+	if err := checkSchemaVersion(3, 2); err == nil {
+		t.Fatal("this binary must refuse a newer schema version")
+	}
+	if err := checkSchemaVersion(1, 2); err != nil {
+		t.Fatalf("a version 1 file must still load: %v", err)
 	}
 }
 
