@@ -56,8 +56,12 @@ type Invite struct {
 	Recipient membership.PersonID
 	Vault     membership.VaultID
 	Payload   []byte
-	Claimed   bool
-	Declined  bool
+	// Note is an optional opaque ciphertext addressed to the recipient beside
+	// the payload. The server never parses it; it is copied and released with
+	// the invite like the payload, and destroyed with it on decline.
+	Note     []byte
+	Claimed  bool
+	Declined bool
 }
 
 // Meta is the list projection of an invite: everything a recipient may know
@@ -66,6 +70,7 @@ type Invite struct {
 type Meta struct {
 	ID      InviteID
 	Vault   membership.VaultID
+	Note    []byte
 	Claimed bool
 }
 
@@ -108,16 +113,22 @@ func NewStore() *Store {
 }
 
 // Put stores a sealed invite addressed to recipient for vault and returns its
-// generated id. The payload is copied in, never aliased.
-func (s *Store) Put(recipient membership.PersonID, vault membership.VaultID, payload []byte) (InviteID, error) {
+// generated id. The payload and the optional note are copied in, never aliased;
+// an absent or empty note stays nil.
+func (s *Store) Put(recipient membership.PersonID, vault membership.VaultID, payload []byte, note []byte) (InviteID, error) {
 	var id InviteID
 	if _, err := rand.Read(id[:]); err != nil {
 		return id, err
 	}
 	buf := make([]byte, len(payload))
 	copy(buf, payload)
+	var noteBuf []byte
+	if len(note) > 0 {
+		noteBuf = make([]byte, len(note))
+		copy(noteBuf, note)
+	}
 	s.mu.Lock()
-	s.byID[id] = Invite{ID: id, Recipient: recipient, Vault: vault, Payload: buf}
+	s.byID[id] = Invite{ID: id, Recipient: recipient, Vault: vault, Payload: buf, Note: noteBuf}
 	s.changed()
 	s.mu.Unlock()
 	return id, nil
@@ -134,7 +145,7 @@ func (s *Store) List(recipient membership.PersonID) []Meta {
 	out := make([]Meta, 0)
 	for _, inv := range s.byID {
 		if inv.Recipient == recipient && !inv.Declined {
-			out = append(out, Meta{ID: inv.ID, Vault: inv.Vault, Claimed: inv.Claimed})
+			out = append(out, Meta{ID: inv.ID, Vault: inv.Vault, Note: append([]byte(nil), inv.Note...), Claimed: inv.Claimed})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -216,6 +227,7 @@ func (s *Store) Decline(recipient membership.PersonID, id InviteID) (Invite, err
 	}
 	inv.Declined = true
 	inv.Payload = nil
+	inv.Note = nil
 	s.byID[id] = inv
 	s.changed()
 	return inv, nil

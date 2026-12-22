@@ -39,6 +39,11 @@ import (
 // server hold it.
 const maxInviteBytes = 64 * 1024
 
+// maxInviteNoteBytes bounds the optional sealed note sent beside an invite. It
+// is ciphertext addressed to the recipient, small enough that the server never
+// holds a second large body per invite.
+const maxInviteNoteBytes = 4096
+
 func personFromSession(sess auth.Session) membership.PersonID {
 	return membership.PersonID(sess.Account)
 }
@@ -46,6 +51,7 @@ func personFromSession(sess auth.Session) membership.PersonID {
 type createInviteReq struct {
 	RecipientPersonIDHex string `json:"recipient_person_id_hex"`
 	PayloadB64           string `json:"payload_b64"`
+	NoteB64              string `json:"note_b64"`
 }
 
 // createInviteResp carries ONLY the outer routing frame. The server echoes the
@@ -89,7 +95,18 @@ func (h *Handler) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	id, err := h.relay.Put(recipient, b.Vault, payload)
+	// The note is opaque ciphertext addressed to the recipient. Empty or absent
+	// is allowed and stores nil; malformed or over-cap is refused before Put so
+	// nothing is stored.
+	var note []byte
+	if req.NoteB64 != "" {
+		note, err = base64.StdEncoding.DecodeString(req.NoteB64)
+		if err != nil || len(note) > maxInviteNoteBytes {
+			writeErr(w, http.StatusBadRequest, "bad_request")
+			return
+		}
+	}
+	id, err := h.relay.Put(recipient, b.Vault, payload, note)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
@@ -104,6 +121,7 @@ func (h *Handler) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 type inviteWire struct {
 	InviteIDHex         string `json:"invite_id_hex"`
 	VaultAccountHashHex string `json:"vault_account_hash_hex"`
+	NoteB64             string `json:"note_b64,omitempty"`
 	Claimed             bool   `json:"claimed"`
 }
 
@@ -121,11 +139,15 @@ func (h *Handler) handleListInvites(w http.ResponseWriter, r *http.Request) {
 	metas := h.relay.List(personFromSession(sess))
 	out := make([]inviteWire, 0, len(metas))
 	for _, m := range metas {
-		out = append(out, inviteWire{
+		w := inviteWire{
 			InviteIDHex:         hex.EncodeToString(m.ID[:]),
 			VaultAccountHashHex: hex.EncodeToString(m.Vault[:]),
 			Claimed:             m.Claimed,
-		})
+		}
+		if len(m.Note) > 0 {
+			w.NoteB64 = base64.StdEncoding.EncodeToString(m.Note)
+		}
+		out = append(out, w)
 	}
 	writeJSON(w, map[string][]inviteWire{"invites": out})
 }

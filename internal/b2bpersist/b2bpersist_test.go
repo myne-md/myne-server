@@ -81,7 +81,7 @@ func TestB2BStateSurvivesARestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue: %v", err)
 	}
-	inviteID, err := s1.Invites.Put(member, v, []byte("sealed-invite-payload"))
+	inviteID, err := s1.Invites.Put(member, v, []byte("sealed-invite-payload"), []byte("sealed-invite-note"))
 	if err != nil {
 		t.Fatalf("invite: %v", err)
 	}
@@ -132,6 +132,9 @@ func TestB2BStateSurvivesARestart(t *testing.T) {
 	if string(inv.Payload) != "sealed-invite-payload" {
 		t.Fatalf("invite payload did not survive: %q", inv.Payload)
 	}
+	if string(inv.Note) != "sealed-invite-note" {
+		t.Fatalf("invite note did not survive: %q", inv.Note)
+	}
 	row, ok := s2.Profiles.Get(v, profileID)
 	if !ok || string(row.Bytes) != "sealed-myy5-bytes" {
 		t.Fatalf("profile did not survive: ok=%v bytes=%q", ok, row.Bytes)
@@ -151,6 +154,100 @@ func TestB2BStateSurvivesARestart(t *testing.T) {
 	}
 	if epoch, ok := s2.Retirements.HighestRetiredEpoch(v); !ok || epoch != 3 {
 		t.Fatalf("retired epoch did not survive: %d ok=%v", epoch, ok)
+	}
+}
+
+// A persisted invite row written before the note field existed still loads: the
+// missing field is nil, not an error, and the payload is intact.
+func TestLegacyPersistedInviteWithoutNoteLoadsNil(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	id := []byte("0123456789abcdef")
+	recipient := person(2)
+	v := vault(9)
+	raw, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"invites": []map[string]any{{
+			"id":        id,
+			"recipient": recipient[:],
+			"vault":     v[:],
+			"payload":   []byte("legacy-sealed-payload"),
+			"claimed":   false,
+		}},
+	})
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newStores()
+	c, err := Wire(s, path)
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	var inviteID relay.InviteID
+	copy(inviteID[:], id)
+	inv, err := s.Invites.Claim(recipient, inviteID)
+	if err != nil {
+		t.Fatalf("claim legacy invite: %v", err)
+	}
+	if string(inv.Payload) != "legacy-sealed-payload" {
+		t.Fatalf("legacy invite payload did not load: %q", inv.Payload)
+	}
+	if inv.Note != nil {
+		t.Fatalf("legacy invite without a note field must load a nil note: %q", inv.Note)
+	}
+	// A save after loading the legacy file writes the current schema version.
+	c.Save()
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	var saved struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse saved file: %v", err)
+	}
+	if saved.Version != 2 {
+		t.Fatalf("saved legacy file version = %d, want 2", saved.Version)
+	}
+}
+
+// A fresh save writes the current schema version.
+func TestFreshSaveWritesCurrentSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	s, _ := newStores()
+	c, err := Wire(s, path)
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	s.Membership.BindOwner(vault(9), person(1))
+	c.Save()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	var saved struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("parse saved file: %v", err)
+	}
+	if saved.Version != 2 {
+		t.Fatalf("fresh save version = %d, want 2", saved.Version)
+	}
+}
+
+// The schema guard is checked against a simulated older binary as well as this
+// one: a v1 binary refuses a v2 file rather than dropping notes, this binary
+// refuses a v3 file, and a v1 file still loads.
+func TestCheckSchemaVersion(t *testing.T) {
+	if err := checkSchemaVersion(2, 1); err == nil {
+		t.Fatal("an older binary must refuse a version 2 file rather than drop notes")
+	}
+	if err := checkSchemaVersion(3, 2); err == nil {
+		t.Fatal("this binary must refuse a newer schema version")
+	}
+	if err := checkSchemaVersion(1, 2); err != nil {
+		t.Fatalf("a version 1 file must still load: %v", err)
 	}
 }
 
